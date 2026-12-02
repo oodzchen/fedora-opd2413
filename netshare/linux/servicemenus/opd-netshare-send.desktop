@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Service
+Name=Send to Phone (OPD NetShare)
+Name[zh_CN]=发送到手机 (OPD NetShare)
+MimeType=application/octet-stream;inode/directory;
+Icon=opd-netshare
+X-KDE-Priority=TopLevel
+Actions=sendToPhone;
+
+[Desktop Action sendToPhone]
+Name=Send to Phone (OPD NetShare)
+Name[zh_CN]=发送到手机 (OPD NetShare)
+Icon=opd-netshare
+Exec=/usr/bin/opd-netshare-send %F

@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
@@ -14,10 +15,12 @@ import android.companion.BluetoothDeviceFilter;
 import android.companion.BluetoothLeDeviceFilter;
 import android.companion.CompanionDeviceManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.IntentSender;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -47,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity {
     private static final int REQ_PERMS = 101;
     private static final int REQ_COMPANION = 102;
+    private static final int REQ_PICK_FILES = 103;
 
     private static final int ROOT_UNKNOWN = 0;
     private static final int ROOT_OK = 1;
@@ -55,6 +59,8 @@ public class MainActivity extends Activity {
     private static final int ADB_UNKNOWN = 0;
     private static final int ADB_ON = 1;
     private static final int ADB_OFF = 2;
+
+    private TextView appVersionView;
 
     private LinearLayout statusCard;
     private View statusDot;
@@ -69,6 +75,11 @@ public class MainActivity extends Activity {
     private TextView targetMacView;
     private Button pickBtn;
     private Button discBtn;
+
+    private TextView transferReadyBadge;
+    private TextView transferStatusView;
+    private Button sendFilesBtn;
+    private Button openDownloadsBtn;
 
     private TextView envPermBadge;
     private TextView envRootBadge;
@@ -181,6 +192,16 @@ public class MainActivity extends Activity {
 
     @SuppressLint("ClickableViewAccessibility")
     private void bindViews() {
+        appVersionView = findViewById(R.id.app_version);
+        if (appVersionView != null) {
+            try {
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                String vn = pi.versionName != null ? pi.versionName : "";
+                appVersionView.setText(vn.isEmpty() ? "" : "v" + vn);
+            } catch (Exception ignored) {
+            }
+        }
+
         statusCard = findViewById(R.id.status_card);
         statusDot = findViewById(R.id.status_dot);
         statusTitleView = findViewById(R.id.status_title);
@@ -194,6 +215,11 @@ public class MainActivity extends Activity {
         targetMacView = findViewById(R.id.target_mac);
         pickBtn = findViewById(R.id.btn_pick_device);
         discBtn = findViewById(R.id.btn_disconnect);
+
+        transferReadyBadge = findViewById(R.id.transfer_ready_badge);
+        transferStatusView = findViewById(R.id.transfer_status_text);
+        sendFilesBtn = findViewById(R.id.btn_send_files);
+        openDownloadsBtn = findViewById(R.id.btn_open_downloads);
 
         envPermBadge = findViewById(R.id.env_perm_badge);
         envRootBadge = findViewById(R.id.env_root_badge);
@@ -224,6 +250,30 @@ public class MainActivity extends Activity {
                 Intent svc = new Intent(this, NetShareService.class);
                 svc.setAction(NetSharePrefs.ACTION_DISCONNECT_SESSION);
                 startService(svc);
+            }
+        });
+
+        sendFilesBtn.setOnClickListener(v -> {
+            if (!NetSharePrefs.STATE_CONNECTED.equals(NetSharePrefs.getState())) {
+                Toast.makeText(this, "请先与平板建立连接后再发送文件", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                startActivityForResult(pick, REQ_PICK_FILES);
+            } catch (Exception e) {
+                Toast.makeText(this, "无法打开文件选择器: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        openDownloadsBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+            } catch (Exception e) {
+                Toast.makeText(this, "请在系统「文件管理 -> Download/OPD-NetShare」查看", Toast.LENGTH_LONG).show();
             }
         });
 
@@ -568,6 +618,34 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_FILES && resultCode == RESULT_OK && data != null) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        uris.add(u);
+                    }
+                }
+            }
+            if (uris.isEmpty() && data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (!uris.isEmpty()) {
+                Intent svc = new Intent(this, NetShareService.class);
+                svc.setAction(NetSharePrefs.ACTION_SEND_FILES);
+                ClipData sendClip = ClipData.newRawUri("opd-send", uris.get(0));
+                for (int i = 1; i < uris.size(); i++) {
+                    sendClip.addItem(new ClipData.Item(uris.get(i)));
+                }
+                svc.setClipData(sendClip);
+                svc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startForegroundService(svc);
+                Toast.makeText(this, "开始向平板发送 " + uris.size() + " 个文件...", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (requestCode == REQ_COMPANION && resultCode == RESULT_OK) {
             String targetMac = NetSharePrefs.getTargetMac(this);
             AssociationInfo info = data != null
@@ -729,6 +807,18 @@ public class MainActivity extends Activity {
         boolean canDisconnect = !NetSharePrefs.STATE_DISABLED.equals(st);
         discBtn.setEnabled(canDisconnect);
         discBtn.setAlpha(canDisconnect ? 1.0f : 0.45f);
+
+        boolean transferReady = NetSharePrefs.STATE_CONNECTED.equals(st) && hasP2p;
+        styleEnvBadge(transferReadyBadge, transferReady, true, transferReady ? "已就绪" : "未连接");
+        sendFilesBtn.setEnabled(transferReady);
+        sendFilesBtn.setAlpha(transferReady ? 1.0f : 0.45f);
+        String xferStatus = NetSharePrefs.getTransferStatus();
+        if (xferStatus.isEmpty()) {
+            transferStatusView.setVisibility(View.GONE);
+        } else {
+            transferStatusView.setText(xferStatus);
+            transferStatusView.setVisibility(View.VISIBLE);
+        }
 
         String mac = NetSharePrefs.getTargetMac(this);
         String name = NetSharePrefs.getTargetName(this);

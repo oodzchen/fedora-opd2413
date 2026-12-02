@@ -4,14 +4,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import sys
 import threading
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path("/usr/share/opd2413/netshare")
+for _p in (SCRIPT_DIR, DATA_DIR):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 import gi
 
 gi.require_version("GLib", "2.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
+
+import opd_netshare_transfer as xfer  # noqa: E402
 
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap  # noqa: E402
@@ -93,6 +104,11 @@ def load_tray_icons() -> dict[str, QIcon]:
 class DbusBridge(QObject):
     status_updated = Signal(dict)
     dbus_error = Signal(str)
+    transfer_started = Signal(int, int, str, object)
+    transfer_progress = Signal(str, int, int, int, int, float)
+    transfer_complete = Signal(list, int)
+    transfer_cancelled = Signal()
+    transfer_error = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -175,6 +191,36 @@ class DbusBridge(QObject):
         )
         return res.unpack()
 
+    def get_transfer_info(self) -> tuple[bool, str, str, int]:
+        res = self.bus.call_sync(
+            BUS_NAME,
+            OBJ_PATH,
+            BUS_NAME,
+            "GetTransferInfo",
+            None,
+            GLib.VariantType("(bssu)"),
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        connected, peer_ip, token, ctrl_port = res.unpack()
+        return bool(connected), str(peer_ip), str(token), int(ctrl_port)
+
+    def request_transfer_link(self, hold_sec: int = 180) -> tuple[bool, str]:
+        res = self.bus.call_sync(
+            BUS_NAME,
+            OBJ_PATH,
+            BUS_NAME,
+            "RequestTransferLink",
+            GLib.Variant("(u)", (int(hold_sec),)),
+            GLib.VariantType("(bs)"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        ok, msg = res.unpack()
+        return bool(ok), str(msg)
+
     def paired_bluez_devices(self) -> list[tuple[str, str]]:
         res = self.bus.call_sync(
             "org.bluez",
@@ -197,14 +243,20 @@ class DbusBridge(QObject):
 
 
 class StatusDialog(QDialog):
-    def __init__(self, bridge: DbusBridge) -> None:
+    def __init__(
+        self,
+        bridge: DbusBridge,
+        on_send_files=None,
+        on_recv_link=None,
+        on_open_recv=None,
+    ) -> None:
         super().__init__()
         self.bridge = bridge
         self.setWindowTitle("OPD2413 设备网络共享")
         app = QApplication.instance()
         if app is not None and not app.windowIcon().isNull():
             self.setWindowIcon(app.windowIcon())
-        self.resize(440, 360)
+        self.resize(480, 420)
 
         layout = QVBoxLayout(self)
         self.info_label = QLabel("正在读取状态...")
@@ -222,6 +274,25 @@ class StatusDialog(QDialog):
         btn_row.addWidget(self.btn_force)
         btn_row.addWidget(self.btn_off)
         layout.addLayout(btn_row)
+
+        self.transfer_label = QLabel("文件传输: 等待连接...")
+        self.transfer_label.setWordWrap(True)
+        layout.addWidget(self.transfer_label)
+
+        xfer_row = QHBoxLayout()
+        self.btn_send_files = QPushButton("发送文件到手机...")
+        self.btn_recv_link = QPushButton("接收手机文件 (建立直连)")
+        self.btn_open_recv = QPushButton("打开接收目录")
+        if on_send_files is not None:
+            self.btn_send_files.clicked.connect(on_send_files)
+        if on_recv_link is not None:
+            self.btn_recv_link.clicked.connect(on_recv_link)
+        if on_open_recv is not None:
+            self.btn_open_recv.clicked.connect(on_open_recv)
+        xfer_row.addWidget(self.btn_send_files)
+        xfer_row.addWidget(self.btn_recv_link)
+        xfer_row.addWidget(self.btn_open_recv)
+        layout.addLayout(xfer_row)
 
         layout.addWidget(QLabel("已配对蓝牙设备（勾选即授权自动共享网络）:"))
         self.peer_list = QListWidget()
@@ -241,6 +312,9 @@ class StatusDialog(QDialog):
         self._updating_peers = False
         self._last_status: dict = {}
 
+    def update_transfer_status(self, text: str) -> None:
+        self.transfer_label.setText(text)
+
     def _switch(self, mode: str) -> None:
         try:
             ok, msg = self.bridge.set_mode(mode)
@@ -251,9 +325,11 @@ class StatusDialog(QDialog):
 
     def update_status(self, st: dict) -> None:
         self._last_status = st
+        mode = str(st.get("mode", "auto"))
+        state = str(st.get("state", "idle"))
         lines = [
-            f"模式: {st.get('mode', '-')}",
-            f"状态: {st.get('state', '-')}",
+            f"模式: {mode}",
+            f"状态: {state}",
             f"手机 MAC / IP: {st.get('peer_mac') or '-'} / {st.get('peer_ip') or '-'}",
             f"IPv6 地址: {st.get('v6_ip') or '-'}",
             f"P2P SSID / 信道: {st.get('ssid') or '-'} ({st.get('freq', 0)} MHz)",
@@ -263,6 +339,7 @@ class StatusDialog(QDialog):
         if st.get("last_error"):
             lines.append(f"提示: {st['last_error']}")
         self.info_label.setText("\n".join(lines))
+        self.btn_recv_link.setEnabled(mode == "auto" and state == "idle")
 
     def reload_peers(self) -> None:
         self._updating_peers = True
@@ -299,8 +376,17 @@ class TrayController:
     def __init__(self, app: QApplication) -> None:
         self.app = app
         self.bridge = DbusBridge()
-        self.dialog = StatusDialog(self.bridge)
+        self.dialog = StatusDialog(
+            self.bridge,
+            on_send_files=self._launch_send_dialog,
+            on_recv_link=self._request_receive_link,
+            on_open_recv=self._open_receive_dir,
+        )
         self.last_state = ""
+        self._transfer_token = ""
+        self._transfer_sig: tuple[str, str, str] = ("", "", "")
+        self.receiver: xfer.TransferReceiverServer | None = None
+        self._active_rx_job: xfer.KdeJobView | None = None
 
         self.icons = load_tray_icons()
 
@@ -318,6 +404,19 @@ class TrayController:
             act.triggered.connect(lambda _checked=False, m=mode: self.bridge.set_mode(m))
 
         self.menu.addSeparator()
+        self.act_send = QAction("发送文件到手机...", self.menu)
+        self.act_send.triggered.connect(self._launch_send_dialog)
+        self.menu.addAction(self.act_send)
+
+        self.act_recv_link = QAction("接收手机文件 (建立临时直连)", self.menu)
+        self.act_recv_link.triggered.connect(self._request_receive_link)
+        self.menu.addAction(self.act_recv_link)
+
+        self.act_open_dir = QAction("打开接收目录", self.menu)
+        self.act_open_dir.triggered.connect(self._open_receive_dir)
+        self.menu.addAction(self.act_open_dir)
+
+        self.menu.addSeparator()
         act_open = QAction("状态与设备授权...", self.menu)
         act_open.triggered.connect(self._show_dialog)
         self.menu.addAction(act_open)
@@ -332,9 +431,168 @@ class TrayController:
 
         self.bridge.status_updated.connect(self._on_status)
         self.bridge.dbus_error.connect(self._on_error)
+        self.bridge.transfer_started.connect(self._on_xfer_started)
+        self.bridge.transfer_progress.connect(self._on_xfer_progress)
+        self.bridge.transfer_complete.connect(self._on_xfer_complete)
+        self.bridge.transfer_cancelled.connect(self._on_xfer_cancelled)
+        self.bridge.transfer_error.connect(self._on_xfer_error)
+        self.app.aboutToQuit.connect(self._stop_receiver)
+
         st = self.bridge.refresh()
         if st:
             self.dialog.reload_peers()
+
+    def _token_provider(self) -> str:
+        return self._transfer_token
+
+    def _start_receiver(self) -> None:
+        if self.receiver is not None:
+            return
+        srv = xfer.TransferReceiverServer(
+            token_provider=self._token_provider,
+            on_start=self.bridge.transfer_started.emit,
+            on_progress=self.bridge.transfer_progress.emit,
+            on_complete=self.bridge.transfer_complete.emit,
+            on_cancel=self.bridge.transfer_cancelled.emit,
+            on_error=self.bridge.transfer_error.emit,
+        )
+        try:
+            srv.start()
+            self.receiver = srv
+        except OSError as exc:
+            self.dialog.update_transfer_status(f"文件传输: 接收监听启动失败 ({exc})")
+
+    def _stop_receiver(self) -> None:
+        job = self._active_rx_job
+        self._active_rx_job = None
+        if job is not None:
+            job.terminate(1, "")
+        srv = self.receiver
+        self.receiver = None
+        if srv is not None:
+            srv.stop()
+
+    def _launch_send_dialog(self) -> None:
+        local_send = SCRIPT_DIR / "opd-netshare-send"
+        cmd = str(local_send) if local_send.is_file() else "/usr/bin/opd-netshare-send"
+        try:
+            subprocess.Popen([cmd], start_new_session=True)
+        except OSError as exc:
+            QMessageBox.warning(self.dialog, "无法启动发送界面", str(exc))
+
+    def _request_receive_link(self) -> None:
+        try:
+            ok, msg = self.bridge.request_transfer_link(180)
+            if ok:
+                self.dialog.update_transfer_status("文件传输: 正在唤醒手机建立临时直连 (180s)...")
+                self.tray.showMessage("文件传输", "正在唤醒手机建立 P2P 直连，连接后即可从手机发送文件", QSystemTrayIcon.MessageIcon.Information, 3000)
+            else:
+                QMessageBox.warning(self.dialog, "无法建立直连", msg)
+        except Exception as exc:
+            QMessageBox.critical(self.dialog, "D-Bus 错误", str(exc))
+
+    def _open_receive_dir(self) -> None:
+        try:
+            recv_dir = xfer.default_receive_dir()
+            subprocess.Popen(["xdg-open", str(recv_dir)], start_new_session=True)
+        except OSError as exc:
+            QMessageBox.warning(self.dialog, "无法打开目录", str(exc))
+
+    def _on_xfer_started(self, count: int, total_bytes: int, first_name: str, cancel_event) -> None:
+        if self._active_rx_job is not None:
+            self._active_rx_job.terminate(1, "")
+            self._active_rx_job = None
+        job = xfer.KdeJobView(start_loop=False)
+        if job.start(
+            desktop_entry="opd-netshare",
+            title="正在接收手机文件",
+            killable=True,
+            immediate=True,
+            on_cancel=cancel_event.set,
+        ):
+            self._active_rx_job = job
+            job.update(
+                title="正在接收手机文件",
+                info_message=f"正在接收 {count} 个文件",
+                percent=0,
+                speed_bps=0,
+                processed_bytes=0,
+                total_bytes=total_bytes,
+                processed_files=0,
+                total_files=count,
+                label1="文件",
+                value1=first_name,
+                label2="保存到",
+                value2=str(xfer.default_receive_dir()),
+            )
+        self.dialog.update_transfer_status(f"文件传输: 准备接收 {count} 个文件 ({xfer.fmt_bytes(total_bytes)})")
+
+    def _on_xfer_progress(
+        self, rel_path: str, idx: int, count: int, done_b: int, tot_b: int, speed_bps: float
+    ) -> None:
+        pct = 100 if tot_b == 0 else min(100, int(done_b * 100 / tot_b))
+        if self._active_rx_job is not None:
+            self._active_rx_job.update(
+                percent=pct,
+                speed_bps=speed_bps,
+                processed_bytes=done_b,
+                total_bytes=tot_b,
+                processed_files=max(0, idx - 1),
+                total_files=count,
+                label1="文件",
+                value1=rel_path,
+            )
+        speed_txt = f" · {xfer.fmt_bytes(int(speed_bps))}/s" if speed_bps > 0 else ""
+        self.dialog.update_transfer_status(
+            f"文件传输: 正在接收 ({idx}/{count}) {pct}%{speed_txt} · {rel_path} · {xfer.fmt_bytes(done_b)}/{xfer.fmt_bytes(tot_b)}"
+        )
+
+    def _on_xfer_complete(self, saved_paths: list, total_bytes: int) -> None:
+        count = len(saved_paths)
+        preview = ", ".join(Path(p).name for p in saved_paths[:2]) + (" 等" if count > 2 else "")
+        recv_dir = xfer.default_receive_dir()
+        summary = f"收到来自手机的 {count} 个文件 ({xfer.fmt_bytes(total_bytes)}): {preview}"
+        self.dialog.update_transfer_status(f"文件传输: {summary}")
+        dest_url = Path(saved_paths[0]).as_uri() if count == 1 else recv_dir.as_uri()
+        if self._active_rx_job is not None:
+            job = self._active_rx_job
+            self._active_rx_job = None
+            job.update(
+                percent=100,
+                speed_bps=0,
+                processed_bytes=total_bytes,
+                total_bytes=total_bytes,
+                processed_files=count,
+                total_files=count,
+            )
+            job.terminate(0, "", dest_url=dest_url)
+            return
+        self.tray.showMessage("收到手机文件", f"{summary}\n保存至 {recv_dir}", QSystemTrayIcon.MessageIcon.Information, 4500)
+        if shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    ["notify-send", "-a", "OPD NetShare", "-i", "opd-netshare", "收到手机文件", f"{summary}\n{recv_dir}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+
+    def _on_xfer_cancelled(self) -> None:
+        if self._active_rx_job is not None:
+            job = self._active_rx_job
+            self._active_rx_job = None
+            job.terminate(1, "")
+        self.dialog.update_transfer_status("文件传输: 已取消接收")
+
+    def _on_xfer_error(self, err: str) -> None:
+        self.dialog.update_transfer_status(f"文件传输: 接收失败 ({err})")
+        if self._active_rx_job is not None:
+            job = self._active_rx_job
+            self._active_rx_job = None
+            job.terminate(100, err)
+            return
+        self.tray.showMessage("接收手机文件失败", err, QSystemTrayIcon.MessageIcon.Warning, 4500)
 
     def _show_dialog(self) -> None:
         self.bridge.refresh()
@@ -351,17 +609,45 @@ class TrayController:
                 self._show_dialog()
 
     def _on_error(self, msg: str) -> None:
+        self._transfer_token = ""
+        self._transfer_sig = ("", "", "")
+        self._stop_receiver()
         self.tray.setIcon(self.icons["off"])
         self.tray.setToolTip(f"OPD 网络共享 (服务未连接: {msg})")
 
     def _on_status(self, st: dict) -> None:
         mode = str(st.get("mode", "auto"))
         state = str(st.get("state", "idle"))
+        peer_ip = str(st.get("peer_ip", ""))
+        ssid = str(st.get("ssid", ""))
         self.dialog.update_status(st)
 
         self.act_auto.setChecked(mode == "auto")
         self.act_force.setChecked(mode == "force")
         self.act_off.setChecked(mode == "off")
+        self.act_recv_link.setEnabled(mode == "auto" and state == "idle")
+
+        if state == "connected":
+            sig = (state, peer_ip, ssid)
+            if sig != self._transfer_sig or not self._transfer_token:
+                try:
+                    ok_info, _pip, tok, _cport = self.bridge.get_transfer_info()
+                    if ok_info and tok:
+                        self._transfer_token = tok
+                        self._transfer_sig = sig
+                except Exception:
+                    pass
+            self._start_receiver()
+            if self.last_state != "connected":
+                self.dialog.update_transfer_status("文件传输: P2P 通道已就绪 (192.168.49.1:24131)")
+        else:
+            self._transfer_token = ""
+            self._transfer_sig = ("", "", "")
+            self._stop_receiver()
+            if state == "advertising":
+                self.dialog.update_transfer_status("文件传输: 正在建立 P2P 连接...")
+            else:
+                self.dialog.update_transfer_status("文件传输: 当前未连接 (可在需要接收时点击建立临时直连，或直接发送自动唤醒)")
 
         if mode == "off":
             self.tray.setIcon(self.icons["off"])

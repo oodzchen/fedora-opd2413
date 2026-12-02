@@ -28,7 +28,10 @@ public final class NetSharePrefs {
     public static final String ACTION_STATE_CHANGED = "local.opd2413.netshare.STATE_CHANGED";
     public static final String ACTION_BLE_MATCH = "local.opd2413.netshare.BLE_MATCH";
     public static final String ACTION_COMPANION_APPEARED = "local.opd2413.netshare.COMPANION_APPEARED";
+    public static final String ACTION_SEND_FILES = "local.opd2413.netshare.SEND_FILES";
+    public static final String ACTION_CANCEL_TRANSFER = "local.opd2413.netshare.CANCEL_TRANSFER";
     public static final String EXTRA_COMPANION_MAC = "companion_mac";
+    public static final String EXTRA_SHARED_TEXT = "shared_text";
 
     private static final String PREF_NAME = "opd_netshare";
     private static final String KEY_ENABLED = "enabled";
@@ -47,6 +50,7 @@ public final class NetSharePrefs {
     private static volatile String sDetail = "未启动";
     private static volatile String sP2pIp = "";
     private static volatile String sUpstream = "";
+    private static volatile String sTransferStatus = "";
 
     private NetSharePrefs() {}
 
@@ -102,6 +106,14 @@ public final class NetSharePrefs {
 
     public static String getUpstream() {
         return sUpstream;
+    }
+
+    public static void setTransferStatus(String status) {
+        sTransferStatus = status == null ? "" : status;
+    }
+
+    public static String getTransferStatus() {
+        return sTransferStatus;
     }
 
     public static void appendLog(String msg) {

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import subprocess
 import sys
 import gi
 
@@ -64,7 +66,8 @@ def usage() -> int:
         "  opd-netshare disconnect\n"
         "  opd-netshare peers\n"
         "  opd-netshare allow <BT_MAC>\n"
-        "  opd-netshare remove <BT_MAC>"
+        "  opd-netshare remove <BT_MAC>\n"
+        "  opd-netshare send <path...>"
     )
     return 2
 
@@ -132,6 +135,12 @@ def main(argv: list[str]) -> int:
         ok, msg = call("RemovePeer", GLib.Variant("(s)", (argv[2],)), "(bs)")
         print(msg)
         return 0 if ok else 1
+
+    if cmd == "send" and len(argv) >= 3:
+        local_send = Path(__file__).resolve().parent / "opd-netshare-send"
+        send_bin = str(local_send) if local_send.is_file() else "/usr/bin/opd-netshare-send"
+        res = subprocess.run([send_bin, "--no-gui", *argv[2:]], check=False)
+        return int(res.returncode)
 
     return usage()
 

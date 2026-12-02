@@ -19,6 +19,7 @@ import android.bluetooth.le.ScanSettings;
 import android.companion.AssociationInfo;
 import android.companion.CompanionDeviceManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -32,6 +33,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.TransportInfo;
+import android.net.Uri;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
@@ -43,6 +45,7 @@ import android.os.SystemClock;
 import android.service.quicksettings.TileService;
 import android.util.Log;
 import android.content.ComponentName;
+import android.app.DownloadManager;
 
 import org.json.JSONObject;
 
@@ -56,23 +59,31 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class NetShareService extends Service {
     private static final String TAG = "OPDNetShare";
     private static final String CHANNEL_ID = "opd_netshare";
+    private static final String TRANSFER_CHANNEL_ID = "opd_netshare_transfer";
     private static final int NOTIF_ID = 2413;
     private static final int BLE_SCAN_REQ_CODE = 2414;
+    private static final int NOTIF_TRANSFER_PROGRESS_ID = 2415;
     private static final long RFCOMM_CONNECT_TIMEOUT_MS = 12_000L;
     private static final long BUSY_LOG_INTERVAL_MS = 10_000L;
     private static final int TCP_CONNECT_TIMEOUT_MS = 4_000;
@@ -82,11 +93,16 @@ public class NetShareService extends Service {
     private static final Pattern SAFE_TOKEN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
     private static final Pattern SAFE_PSK = Pattern.compile("^[A-Za-z0-9._-]{8,63}$");
     private static final Pattern SAFE_V6 = Pattern.compile("^[0-9a-fA-F:]{2,64}$");
+    private static final Pattern SAFE_OFFER_ID = Pattern.compile("^[A-Za-z0-9_-]{8,64}$");
     private static final Pattern STA_FREQ_PAT = Pattern.compile("sta_freq=(\\d+)");
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService helperExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService netExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService transferExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger transferNotifSeq = new AtomicInteger(2420);
+    private final AtomicBoolean transferCancelled = new AtomicBoolean(false);
+    private final AtomicReference<Socket> activeTransferSocket = new AtomicReference<>(null);
 
     private BluetoothManager btManager;
     private BluetoothAdapter btAdapter;
@@ -116,6 +132,8 @@ public class NetShareService extends Service {
     private volatile String activeV6Ip = "";
     private volatile String activeV6Ll = "";
     private volatile String activeTabletLl = "none";
+    private volatile String activeCtrlGw = "";
+    private volatile String activeTransferToken = "";
     private volatile long lastAttemptMs = 0L;
     private volatile long lastScanRestartMs = 0L;
     private volatile long lastBusyLogMs = 0L;
@@ -365,6 +383,16 @@ public class NetShareService extends Service {
             disconnectCurrentSessionOnly();
             return START_STICKY;
         }
+        if (NetSharePrefs.ACTION_SEND_FILES.equals(action)) {
+            List<Uri> uris = extractSendUris(intent);
+            String sharedText = intent != null ? intent.getStringExtra(NetSharePrefs.EXTRA_SHARED_TEXT) : null;
+            handleOutboundSend(uris, sharedText);
+            return NetSharePrefs.isEnabled(this) ? START_STICKY : START_NOT_STICKY;
+        }
+        if (NetSharePrefs.ACTION_CANCEL_TRANSFER.equals(action)) {
+            cancelActiveTransfer();
+            return NetSharePrefs.isEnabled(this) ? START_STICKY : START_NOT_STICKY;
+        }
         if (NetSharePrefs.ACTION_BLE_MATCH.equals(action)) {
             if (!NetSharePrefs.isEnabled(this)) {
                 stopEverythingAndExit();
@@ -444,6 +472,7 @@ public class NetShareService extends Service {
         }
         helperExecutor.shutdownNow();
         netExecutor.shutdownNow();
+        transferExecutor.shutdownNow();
         updateStatus(NetSharePrefs.STATE_DISABLED, "已停止", "", "");
         super.onDestroy();
     }
@@ -521,6 +550,268 @@ public class NetShareService extends Service {
         );
         ch.setShowBadge(false);
         notifManager.createNotificationChannel(ch);
+
+        NotificationChannel xferCh = new NotificationChannel(
+                TRANSFER_CHANNEL_ID,
+                getString(R.string.notif_transfer_channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+        );
+        notifManager.createNotificationChannel(xferCh);
+    }
+
+    private List<Uri> extractSendUris(Intent intent) {
+        Set<Uri> uris = new LinkedHashSet<>();
+        if (intent == null) {
+            return Collections.emptyList();
+        }
+        ClipData clip = intent.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) {
+                    uris.add(u);
+                }
+            }
+        }
+        Uri single = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+        if (single != null) {
+            uris.add(single);
+        }
+        List<Uri> multi = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+        if (multi != null) {
+            for (Uri u : multi) {
+                if (u != null) {
+                    uris.add(u);
+                }
+            }
+        }
+        return new ArrayList<>(uris);
+    }
+
+    private void updateTransferStatus(String statusText) {
+        NetSharePrefs.setTransferStatus(statusText);
+        Intent b = new Intent(NetSharePrefs.ACTION_STATE_CHANGED);
+        b.setPackage(getPackageName());
+        sendBroadcast(b);
+    }
+
+    private void cancelActiveTransfer() {
+        transferCancelled.set(true);
+        Socket sock = activeTransferSocket.getAndSet(null);
+        if (sock != null) {
+            netExecutor.execute(() -> {
+                try {
+                    sock.close();
+                } catch (IOException ignored) {
+                }
+            });
+        }
+        if (notifManager != null) {
+            notifManager.cancel(NOTIF_TRANSFER_PROGRESS_ID);
+        }
+        updateTransferStatus("已请求取消文件传输...");
+        log("用户取消了当前文件传输");
+    }
+
+    private void postTransferProgress(
+            String title,
+            String relPath,
+            int idx,
+            int count,
+            long doneBytes,
+            long totalBytes,
+            long speedBps
+    ) {
+        if (notifManager == null) {
+            return;
+        }
+        int pct = totalBytes > 0L ? (int) Math.min(100L, (doneBytes * 100L) / totalBytes) : 100;
+        String speedStr = speedBps > 0L ? (FileTransferManager.fmtBytes(speedBps) + "/s") : "计算中...";
+        String detail = relPath + " · " + FileTransferManager.fmtBytes(doneBytes)
+                + "/" + FileTransferManager.fmtBytes(totalBytes);
+
+        Intent cancelIntent = new Intent(this, NetShareService.class);
+        cancelIntent.setAction(NetSharePrefs.ACTION_CANCEL_TRANSFER);
+        PendingIntent cancelPi = PendingIntent.getService(
+                this,
+                3,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Notification.Builder nb = new Notification.Builder(this, TRANSFER_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_opd_share)
+                .setContentTitle(title + " (" + idx + "/" + count + ")")
+                .setContentText(detail)
+                .setSubText(pct + "% · " + speedStr)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setProgress(100, pct, totalBytes <= 0L)
+                .addAction(new Notification.Action.Builder(null, "取消", cancelPi).build());
+        notifManager.notify(NOTIF_TRANSFER_PROGRESS_ID, nb.build());
+    }
+
+    private void postTransferDone(String title, String detail, Uri openSingleUri, boolean openDownloads) {
+        if (notifManager == null) {
+            return;
+        }
+        notifManager.cancel(NOTIF_TRANSFER_PROGRESS_ID);
+        Intent clickIntent;
+        if (openSingleUri != null) {
+            clickIntent = new Intent(Intent.ACTION_VIEW);
+            clickIntent.setData(openSingleUri);
+            clickIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        } else if (openDownloads) {
+            clickIntent = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+        } else {
+            clickIntent = new Intent(this, MainActivity.class);
+        }
+        int nid = transferNotifSeq.getAndIncrement();
+        PendingIntent pi = PendingIntent.getActivity(
+                this,
+                nid,
+                clickIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        Notification n = new Notification.Builder(this, TRANSFER_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_opd_share)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setStyle(new Notification.BigTextStyle().bigText(detail))
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        notifManager.notify(nid, n);
+    }
+
+    private void handleOutboundSend(List<Uri> uris, String sharedText) {
+        if ((uris == null || uris.isEmpty()) && (sharedText == null || sharedText.isEmpty())) {
+            return;
+        }
+        transferExecutor.execute(() -> {
+            long deadline = SystemClock.elapsedRealtime() + 15_000L;
+            while (!p2pActive && connecting && SystemClock.elapsedRealtime() < deadline) {
+                try {
+                    Thread.sleep(250L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            String gw = activeCtrlGw;
+            String tok = activeTransferToken;
+            String localIp = activeP2pIp;
+            if (!p2pActive || gw.isEmpty() || tok.isEmpty()) {
+                String err = "未连接到平板，无法发送文件（请先开启共享并等待连接）";
+                log(err);
+                updateTransferStatus("最近发送失败: 未连接到平板");
+                postTransferDone("发送到平板失败", err, null, false);
+                if (!NetSharePrefs.isEnabled(this) && !isSessionBusy()) {
+                    stopEverythingAndExit();
+                }
+                return;
+            }
+            transferCancelled.set(false);
+            try {
+                FileTransferManager.TransferCallbacks cb = (relPath, idx, count, doneB, totB, speedBps) -> {
+                    int pct = totB > 0L ? (int) Math.min(100L, (doneB * 100L) / totB) : 100;
+                    String speedStr = speedBps > 0L ? (FileTransferManager.fmtBytes(speedBps) + "/s") : "";
+                    String msg = "正在发送 (" + idx + "/" + count + ") " + pct + "%"
+                            + (speedStr.isEmpty() ? "" : " · " + speedStr)
+                            + " · " + relPath;
+                    updateTransferStatus(msg);
+                    postTransferProgress("发送到平板", relPath, idx, count, doneB, totB, speedBps);
+                };
+                FileTransferManager.TransferResult res;
+                if (uris != null && !uris.isEmpty()) {
+                    res = FileTransferManager.pushUrisToTablet(
+                            this, localIp, gw, tok, uris, cb, transferCancelled, activeTransferSocket);
+                } else {
+                    res = FileTransferManager.pushTextToTablet(
+                            localIp, gw, tok, sharedText, cb, transferCancelled, activeTransferSocket);
+                }
+                String okMsg = "已发送到平板: " + res.fileCount + " 个文件 ("
+                        + FileTransferManager.fmtBytes(res.totalBytes) + ") · " + res.summaryNames;
+                log(okMsg);
+                updateTransferStatus(okMsg);
+                postTransferDone("已发送到平板", okMsg, null, false);
+            } catch (FileTransferManager.TransferCancelledException ce) {
+                if (notifManager != null) {
+                    notifManager.cancel(NOTIF_TRANSFER_PROGRESS_ID);
+                }
+                log("发送到平板已取消");
+                updateTransferStatus("已取消文件发送");
+            } catch (Exception e) {
+                String err = e.getMessage() == null ? "未知错误" : e.getMessage();
+                log("发送到平板失败: " + err);
+                updateTransferStatus("最近发送失败: " + err);
+                postTransferDone("发送到平板失败", err, null, false);
+            }
+        });
+    }
+
+    private void handleIncomingOffer(
+            String offerId,
+            int port,
+            int fileCount,
+            long totalBytes,
+            String firstName
+    ) {
+        if (!SAFE_OFFER_ID.matcher(offerId).matches() || port < 1024 || port > 65535) {
+            log("忽略非法文件接收通知: id=" + offerId + ", port=" + port);
+            return;
+        }
+        String gw = activeCtrlGw;
+        String tok = activeTransferToken;
+        String localIp = activeP2pIp;
+        if (!p2pActive || gw.isEmpty() || tok.isEmpty()) {
+            log("收到平板文件传输请求，但当前 P2P 会话未就绪");
+            return;
+        }
+        log("收到平板发送请求: " + fileCount + " 个文件 (" + FileTransferManager.fmtBytes(totalBytes)
+                + "), 首文件=" + firstName);
+        transferExecutor.execute(() -> {
+            transferCancelled.set(false);
+            try {
+                FileTransferManager.TransferResult res = FileTransferManager.pullOfferFromTablet(
+                        this,
+                        localIp,
+                        gw,
+                        port,
+                        tok,
+                        offerId,
+                        (relPath, idx, count, doneB, totB, speedBps) -> {
+                            int pct = totB > 0L ? (int) Math.min(100L, (doneB * 100L) / totB) : 100;
+                            String speedStr = speedBps > 0L ? (FileTransferManager.fmtBytes(speedBps) + "/s") : "";
+                            String msg = "正在接收 (" + idx + "/" + count + ") " + pct + "%"
+                                    + (speedStr.isEmpty() ? "" : " · " + speedStr)
+                                    + " · " + relPath;
+                            updateTransferStatus(msg);
+                            postTransferProgress("接收平板文件", relPath, idx, count, doneB, totB, speedBps);
+                        },
+                        transferCancelled,
+                        activeTransferSocket
+                );
+                String okMsg = "已接收来自平板的 " + res.fileCount + " 个文件 ("
+                        + FileTransferManager.fmtBytes(res.totalBytes) + "): " + res.summaryNames
+                        + "（已保存至 Download/OPD-NetShare）";
+                log(okMsg);
+                updateTransferStatus(okMsg);
+                Uri singleUri = (res.savedUris != null && res.savedUris.size() == 1) ? res.savedUris.get(0) : null;
+                postTransferDone("收到平板文件", okMsg, singleUri, true);
+            } catch (FileTransferManager.TransferCancelledException ce) {
+                if (notifManager != null) {
+                    notifManager.cancel(NOTIF_TRANSFER_PROGRESS_ID);
+                }
+                log("接收平板文件已取消");
+                updateTransferStatus("已取消文件接收");
+            } catch (Exception e) {
+                String err = e.getMessage() == null ? "未知错误" : e.getMessage();
+                log("接收平板文件失败: " + err);
+                updateTransferStatus("最近接收失败: " + err);
+                postTransferDone("接收平板文件失败", err, null, false);
+            }
+        });
     }
 
     private Notification buildNotification(String content) {
@@ -1165,6 +1456,14 @@ public class NetShareService extends Service {
                 String cmd = obj.optString("cmd", "");
                 if ("ping".equals(cmd)) {
                     sendPong(tcpOut);
+                } else if ("transfer_offer".equals(cmd)) {
+                    handleIncomingOffer(
+                            obj.optString("id", ""),
+                            obj.optInt("port", 0),
+                            obj.optInt("count", 0),
+                            obj.optLong("total_bytes", 0L),
+                            obj.optString("first_name", "")
+                    );
                 } else if ("stop".equals(cmd)) {
                     log("收到平板停止指令，正在释放 P2P 共享");
                     return true;
@@ -1362,6 +1661,8 @@ public class NetShareService extends Service {
                     activeV6Ll = v6Ll;
                     activeV6OutIf = v6Out;
                     activeV6Ip = v6Ip;
+                    activeCtrlGw = gw;
+                    activeTransferToken = FileTransferManager.deriveTransferToken(ctrlToken);
                     p2pActive = true;
                     everConnected = true;
                     reconnectAttempt = 0;
@@ -1405,6 +1706,14 @@ public class NetShareService extends Service {
                     }
                 } else if ("ping".equals(cmd)) {
                     sendPong(writer);
+                } else if ("transfer_offer".equals(cmd)) {
+                    handleIncomingOffer(
+                            obj.optString("id", ""),
+                            obj.optInt("port", 0),
+                            obj.optInt("count", 0),
+                            obj.optLong("total_bytes", 0L),
+                            obj.optString("first_name", "")
+                    );
                 } else if ("stop".equals(cmd)) {
                     cleanStop = true;
                     log("收到平板停止指令，正在释放 P2P 共享");
@@ -1454,6 +1763,8 @@ public class NetShareService extends Service {
             activeV6OutIf = "none";
             activeV6Ip = "";
             activeTabletLl = "none";
+            activeCtrlGw = "";
+            activeTransferToken = "";
             activeWriter = null;
             Socket tcpSock = activeTcpSocket;
             activeTcpSocket = null;

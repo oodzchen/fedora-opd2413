@@ -10,6 +10,14 @@
         <item name="android:windowLightNavigationBar">@bool/is_light_theme</item>
     </style>
 
+    <style name="Theme.OpdNetShare.Translucent" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+
     <style name="OpdButtonPrimary">
         <item name="android:background">@drawable/bg_btn_primary</item>
         <item name="android:textColor">@color/on_accent_primary</item>

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import configparser
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -83,6 +84,29 @@ INTROSPECTION_XML = """
     <method name="DisconnectNow">
       <arg name="ok" type="b" direction="out"/>
     </method>
+    <method name="GetTransferInfo">
+      <arg name="connected" type="b" direction="out"/>
+      <arg name="peer_ip" type="s" direction="out"/>
+      <arg name="token" type="s" direction="out"/>
+      <arg name="ctrl_port" type="u" direction="out"/>
+    </method>
+    <method name="RequestTransferLink">
+      <arg name="hold_sec" type="u" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+      <arg name="message" type="s" direction="out"/>
+    </method>
+    <method name="ReleaseTransferLink">
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="NotifyTransferOffer">
+      <arg name="offer_id" type="s" direction="in"/>
+      <arg name="port" type="u" direction="in"/>
+      <arg name="file_count" type="u" direction="in"/>
+      <arg name="total_bytes" type="t" direction="in"/>
+      <arg name="first_name" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+      <arg name="message" type="s" direction="out"/>
+    </method>
     <signal name="StatusChanged">
       <arg name="status" type="a{sv}"/>
     </signal>
@@ -138,6 +162,13 @@ def random_credentials() -> tuple[str, str]:
     alphabet = string.ascii_letters + string.digits
     psk = "".join(secrets.choice(alphabet) for _ in range(24))
     return f"DIRECT-op-{suffix}", psk
+
+
+def derive_transfer_token(session_token: str) -> str:
+    """Derive a scoped HMAC-SHA256 token for LAN file transfer over p2p0."""
+    if not session_token:
+        return ""
+    return hmac.new(session_token.encode("utf-8"), b"opd-transfer-v1", hashlib.sha256).hexdigest()
 
 
 def get_iface_v6_ll(iface: str = AP_IFACE) -> str:
@@ -388,6 +419,7 @@ class NetShareDaemon:
         self.rfcomm_sock: socket.socket | None = None
         self.rfcomm_thread: threading.Thread | None = None
         self.session_token = ""
+        self.transfer_hold_until = 0.0
         self.ctrl_server_sock: socket.socket | None = None
         self.ctrl_sock: socket.socket | None = None
         self.ctrl_upgraded = False
@@ -989,45 +1021,90 @@ class NetShareDaemon:
                 req_freq = getattr(self, "requested_freq", 0)
                 if req_freq:
                     self.failed_freqs.pop(req_freq, None)
-                # Beat dead/captive Wi-Fi (metric 600) or explicit Force mode; otherwise stay fallback 700.
-                metric = (
-                    METRIC_OVERRIDE_WIFI
-                    if (self.mode == "force" or (self.wlp_has_def and not self.wlp_net_ok))
-                    else METRIC_AUTO_FALLBACK
+                transfer_only = (
+                    self.mode == "auto"
+                    and self.wlp_net_ok
+                    and time.monotonic() < getattr(self, "transfer_hold_until", 0.0)
                 )
+                prev_metric = getattr(self, "active_metric", 0)
+                if transfer_only:
+                    metric = 0
+                else:
+                    # Beat dead/captive Wi-Fi (metric 600) or explicit Force mode; otherwise stay fallback 700.
+                    metric = (
+                        METRIC_OVERRIDE_WIFI
+                        if (self.mode == "force" or (self.wlp_has_def and not self.wlp_net_ok))
+                        else METRIC_AUTO_FALLBACK
+                    )
                 self.active_metric = metric
 
-            run_cmd(
-                [
-                    "ip",
-                    "-4",
-                    "route",
-                    "replace",
-                    "default",
-                    "via",
-                    peer_ip,
-                    "dev",
-                    AP_IFACE,
-                    "proto",
-                    "static",
-                    "src",
-                    AP_GW_IP,
-                    "metric",
-                    str(metric),
-                ]
-            )
-
-            dns_servers = list(DNS_SERVERS)
             v6_summary = ""
-            if v6_ll is not None or v6_ip is not None or v6_out is not None:
-                clean_ll = normalize_v6_addr(v6_ll or "", require_link_local=True)
-                clean_ip = normalize_v6_addr(v6_ip or "", require_link_local=False)
-                out_ok = str(v6_out or "").strip() not in ("", "none")
-                if clean_ll and clean_ip and out_ok:
-                    old_v6 = self.p2p_v6_ip
-                    if old_v6 and old_v6 != clean_ip:
-                        run_cmd(["ip", "-6", "addr", "del", f"{old_v6}/128", "dev", AP_IFACE])
-                    run_cmd(["ip", "-6", "addr", "replace", f"{clean_ip}/128", "dev", AP_IFACE, "nodad"])
+            if transfer_only:
+                if prev_metric != 0:
+                    run_cmd(["resolvectl", "revert", AP_IFACE])
+                    run_cmd(["ip", "-4", "route", "del", "default", "dev", AP_IFACE])
+                    run_cmd(["ip", "-6", "route", "del", "default", "dev", AP_IFACE])
+            else:
+                run_cmd(
+                    [
+                        "ip",
+                        "-4",
+                        "route",
+                        "replace",
+                        "default",
+                        "via",
+                        peer_ip,
+                        "dev",
+                        AP_IFACE,
+                        "proto",
+                        "static",
+                        "src",
+                        AP_GW_IP,
+                        "metric",
+                        str(metric),
+                    ]
+                )
+
+                dns_servers = list(DNS_SERVERS)
+                if v6_ll is not None or v6_ip is not None or v6_out is not None:
+                    clean_ll = normalize_v6_addr(v6_ll or "", require_link_local=True)
+                    clean_ip = normalize_v6_addr(v6_ip or "", require_link_local=False)
+                    out_ok = str(v6_out or "").strip() not in ("", "none")
+                    if clean_ll and clean_ip and out_ok:
+                        old_v6 = self.p2p_v6_ip
+                        if old_v6 and old_v6 != clean_ip:
+                            run_cmd(["ip", "-6", "addr", "del", f"{old_v6}/128", "dev", AP_IFACE])
+                        run_cmd(["ip", "-6", "addr", "replace", f"{clean_ip}/128", "dev", AP_IFACE, "nodad"])
+                        run_cmd(
+                            [
+                                "ip",
+                                "-6",
+                                "route",
+                                "replace",
+                                "default",
+                                "via",
+                                clean_ll,
+                                "dev",
+                                AP_IFACE,
+                                "proto",
+                                "static",
+                                "src",
+                                clean_ip,
+                                "metric",
+                                str(metric),
+                            ]
+                        )
+                        self.p2p_v6_ip = clean_ip
+                        self.p2p_v6_ll = clean_ll
+                        dns_servers.extend(DNS6_SERVERS)
+                        v6_summary = f", v6={clean_ip} via {clean_ll}"
+                    else:
+                        run_cmd(["ip", "-6", "route", "del", "default", "dev", AP_IFACE])
+                        if self.p2p_v6_ip:
+                            run_cmd(["ip", "-6", "addr", "del", f"{self.p2p_v6_ip}/128", "dev", AP_IFACE])
+                        self.p2p_v6_ip = ""
+                        self.p2p_v6_ll = ""
+                elif self.p2p_v6_ip and self.p2p_v6_ll:
                     run_cmd(
                         [
                             "ip",
@@ -1036,52 +1113,22 @@ class NetShareDaemon:
                             "replace",
                             "default",
                             "via",
-                            clean_ll,
+                            self.p2p_v6_ll,
                             "dev",
                             AP_IFACE,
                             "proto",
                             "static",
                             "src",
-                            clean_ip,
+                            self.p2p_v6_ip,
                             "metric",
                             str(metric),
                         ]
                     )
-                    self.p2p_v6_ip = clean_ip
-                    self.p2p_v6_ll = clean_ll
                     dns_servers.extend(DNS6_SERVERS)
-                    v6_summary = f", v6={clean_ip} via {clean_ll}"
-                else:
-                    run_cmd(["ip", "-6", "route", "del", "default", "dev", AP_IFACE])
-                    if self.p2p_v6_ip:
-                        run_cmd(["ip", "-6", "addr", "del", f"{self.p2p_v6_ip}/128", "dev", AP_IFACE])
-                    self.p2p_v6_ip = ""
-                    self.p2p_v6_ll = ""
-            elif self.p2p_v6_ip and self.p2p_v6_ll:
-                run_cmd(
-                    [
-                        "ip",
-                        "-6",
-                        "route",
-                        "replace",
-                        "default",
-                        "via",
-                        self.p2p_v6_ll,
-                        "dev",
-                        AP_IFACE,
-                        "proto",
-                        "static",
-                        "src",
-                        self.p2p_v6_ip,
-                        "metric",
-                        str(metric),
-                    ]
-                )
-                dns_servers.extend(DNS6_SERVERS)
-                v6_summary = f", v6={self.p2p_v6_ip} via {self.p2p_v6_ll}"
+                    v6_summary = f", v6={self.p2p_v6_ip} via {self.p2p_v6_ll}"
 
-            run_cmd(["resolvectl", "dns", AP_IFACE, *dns_servers])
-            run_cmd(["resolvectl", "default-route", AP_IFACE, "true"])
+                run_cmd(["resolvectl", "dns", AP_IFACE, *dns_servers])
+                run_cmd(["resolvectl", "default-route", AP_IFACE, "true"])
 
         persist_freq = False
         with self.lock:
@@ -1097,7 +1144,10 @@ class NetShareDaemon:
             except OSError:
                 pass
         self._unregister_adv()
-        log(f"Connected via phone {peer_ip} (metric={metric}{v6_summary})")
+        if transfer_only:
+            log(f"Connected via phone {peer_ip} (transfer-only, keeping wlp1s0 route)")
+        else:
+            log(f"Connected via phone {peer_ip} (metric={metric}{v6_summary})")
         self._emit_status()
 
     def _stop_ap_and_routes(self) -> None:
@@ -1358,6 +1408,21 @@ class NetShareDaemon:
             except OSError:
                 pass
 
+    def _send_control_json(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with self.lock:
+            ctrl_up = getattr(self, "ctrl_upgraded", False)
+            ctrl_sock = getattr(self, "ctrl_sock", None)
+            rfcomm_sock = getattr(self, "rfcomm_sock", None)
+            sock = ctrl_sock if (ctrl_up and ctrl_sock is not None) else rfcomm_sock
+        if sock is None:
+            return False, "No active control channel"
+        try:
+            sock.sendall(data)
+            return True, "sent"
+        except OSError as exc:
+            return False, str(exc)
+
     def _teardown_session(self, send_stop: bool = True, keep_bt_on: bool = False) -> None:
         self._unregister_adv()
         if not keep_bt_on:
@@ -1375,6 +1440,8 @@ class NetShareDaemon:
             self.peer_mac = ""
             self.session_token = ""
             self.ctrl_upgraded = False
+            if getattr(self, "mode", "auto") == "off" or getattr(self, "suspended", False):
+                self.transfer_hold_until = 0.0
         self._emit_status()
 
     def _begin_advertising(self) -> None:
@@ -1382,6 +1449,7 @@ class NetShareDaemon:
             if self.state != "idle" or self.shutting_down:
                 return
             mode = self.mode
+            transfer_active = time.monotonic() < getattr(self, "transfer_hold_until", 0.0)
         if mode == "auto":
             has_def, net_ok = probe_wlp1s0_internet()
             wlp_freq = get_wlp1s0_freq()
@@ -1389,7 +1457,7 @@ class NetShareDaemon:
                 with self.lock:
                     if wlp_freq in get_ap_allowed_5g_freqs():
                         self.last_wlp_5g_freq = wlp_freq
-            if net_ok:
+            if net_ok and not transfer_active:
                 with self.lock:
                     self.wlp_has_def = has_def
                     self.wlp_net_ok = True
@@ -1760,6 +1828,7 @@ class NetShareDaemon:
         action = ""
         peer_ip = ""
         with self.lock:
+            transfer_active = time.monotonic() < getattr(self, "transfer_hold_until", 0.0)
             if self.shutting_down or self.suspended or self.mode == "off":
                 if self.state != "idle":
                     action = "teardown_off"
@@ -1780,7 +1849,10 @@ class NetShareDaemon:
                     self.wlp_down_streak = 0
                     if self.wlp_ok_streak >= 2:
                         self.failed_freqs.clear()
-                    if self.state != "idle" and self.wlp_ok_streak >= 2:
+                    if transfer_active:
+                        if self.state == "idle":
+                            action = "advertise"
+                    elif self.state != "idle" and self.wlp_ok_streak >= 2:
                         log("wlp1s0 internet recovered; stopping mobile share")
                         action = "teardown_off"
                 else:
@@ -1789,6 +1861,9 @@ class NetShareDaemon:
                     if self.state == "idle" and self.wlp_down_streak >= 1:
                         log("wlp1s0 offline or no internet; starting mobile share request")
                         action = "advertise"
+                    elif self.state == "connected" and self.peer_ip and getattr(self, "active_metric", 0) == 0:
+                        action = "reroute"
+                        peer_ip = self.peer_ip
 
         if action == "teardown_off":
             self._teardown_session(send_stop=True, keep_bt_on=False)
@@ -2086,6 +2161,8 @@ class NetShareDaemon:
                 self.wlp_down_streak = 0
                 self.failed_freqs.clear()
                 self.last_error = ""
+                if mode == "off":
+                    self.transfer_hold_until = 0.0
                 self.save_config()
             inv.return_value(GLib.Variant("(bs)", (True, f"Mode set to {mode}")))
             self._emit_status()
@@ -2127,11 +2204,71 @@ class NetShareDaemon:
                 if self.mode == "force":
                     self.mode = "auto"
                     self.save_config()
+                self.transfer_hold_until = 0.0
                 need_stop = self.state != "idle"
             inv.return_value(GLib.Variant("(b)", (True,)))
             self._emit_status()
             if need_stop:
                 self._submit_worker(self._teardown_session, True, False)
+            return
+        if method == "GetTransferInfo":
+            with self.lock:
+                connected = self.state == "connected" and bool(self.session_token)
+                peer_ip = self.peer_ip if connected else ""
+                token = derive_transfer_token(self.session_token) if connected else ""
+            inv.return_value(GLib.Variant("(bssu)", (connected, peer_ip, token, CTRL_PORT)))
+            return
+        if method == "RequestTransferLink":
+            raw_hold = int(params.unpack()[0])
+            hold_sec = 120 if raw_hold <= 0 else max(15, min(600, raw_hold))
+            with self.lock:
+                if self.mode == "off":
+                    inv.return_value(GLib.Variant("(bs)", (False, "NetShare mode is off")))
+                    return
+                if not self.allowed_peers:
+                    inv.return_value(GLib.Variant("(bs)", (False, "No allowed peer MAC configured")))
+                    return
+                self.transfer_hold_until = max(
+                    getattr(self, "transfer_hold_until", 0.0),
+                    time.monotonic() + float(hold_sec),
+                )
+                connected = self.state == "connected"
+            inv.return_value(GLib.Variant("(bs)", (True, "connected" if connected else "connecting")))
+            self._schedule_eval()
+            return
+        if method == "ReleaseTransferLink":
+            with self.lock:
+                cur = getattr(self, "transfer_hold_until", 0.0)
+                if cur > 0.0:
+                    self.transfer_hold_until = min(cur, time.monotonic() + 15.0)
+            inv.return_value(GLib.Variant("(b)", (True,)))
+            self._schedule_eval()
+            return
+        if method == "NotifyTransferOffer":
+            offer_id, port, file_count, total_bytes, first_name = params.unpack()
+            offer_id_s = str(offer_id)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", offer_id_s):
+                inv.return_value(GLib.Variant("(bs)", (False, "Invalid offer_id")))
+                return
+            if not (1024 <= int(port) <= 65535) or int(file_count) < 1 or int(total_bytes) < 0:
+                inv.return_value(GLib.Variant("(bs)", (False, "Invalid transfer parameters")))
+                return
+            with self.lock:
+                connected = self.state == "connected"
+            if not connected:
+                inv.return_value(GLib.Variant("(bs)", (False, "Phone is not connected")))
+                return
+            ok, msg = self._send_control_json(
+                {
+                    "cmd": "transfer_offer",
+                    "id": offer_id_s,
+                    "port": int(port),
+                    "count": int(file_count),
+                    "total_bytes": int(total_bytes),
+                    "first_name": str(first_name)[:180],
+                }
+            )
+            inv.return_value(GLib.Variant("(bs)", (ok, msg)))
             return
         inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method {method}")
 

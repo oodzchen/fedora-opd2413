@@ -1,0 +1,415 @@
+#!/usr/bin/python3
+"""Send files/folders from Fedora tablet to the paired Android phone over P2P Wi-Fi."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path("/usr/share/opd2413/netshare")
+for p in (SCRIPT_DIR, DATA_DIR):
+    if p.is_dir() and str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import opd_netshare_transfer as xfer  # noqa: E402
+
+
+def _notify_desktop(title: str, body: str) -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "OPD NetShare", "-i", "opd-netshare", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+
+def _await_transfer_link(
+    cancel_event: threading.Event,
+    status_cb,
+    timeout_sec: float = 45.0,
+) -> tuple[bool, str, str, bool]:
+    """Ensure P2P link is up and return (ok, err_or_token, peer_ip, woke_link)."""
+    try:
+        connected, peer_ip, token, _ = xfer.dbus_get_transfer_info()
+    except Exception as exc:
+        return False, f"无法连接 opd-netshare 服务: {exc}", "", False
+
+    if connected and token:
+        return True, token, peer_ip, False
+
+    ok_req, msg_req = xfer.dbus_request_transfer_link(120)
+    if not ok_req:
+        return False, f"无法建立直连: {msg_req}", "", False
+
+    deadline = time.monotonic() + timeout_sec
+    started = time.monotonic()
+    while time.monotonic() < deadline:
+        if cancel_event.is_set():
+            xfer.dbus_release_transfer_link()
+            return False, "已取消发送", "", False
+        elapsed = int(time.monotonic() - started)
+        if status_cb:
+            status_cb(f"正在唤醒手机建立 P2P 高速直连... ({elapsed}s)")
+        try:
+            connected, peer_ip, token, _ = xfer.dbus_get_transfer_info()
+            if connected and token:
+                return True, token, peer_ip, True
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    xfer.dbus_release_transfer_link()
+    return False, "等待手机连接 P2P 超时，请确认手机蓝牙已开启且 OPD NetShare 在后台运行", "", False
+
+
+def _run_cli(paths: list[Path]) -> int:
+    if not paths:
+        sys.stderr.write("Usage: opd-netshare-send [--no-gui] <path...>\n")
+        return 2
+    try:
+        entries = xfer.collect_send_entries(paths)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+    total = sum(e.size for e in entries)
+    print(f"准备发送 {len(entries)} 个文件 ({xfer.fmt_bytes(total)}) 到手机...")
+    cancel_event = threading.Event()
+    woke_link = False
+    try:
+        ok_link, tok_or_err, _peer_ip, woke_link = _await_transfer_link(
+            cancel_event,
+            lambda msg: print(f"[opd-netshare-send] {msg}"),
+        )
+        if not ok_link:
+            sys.stderr.write(f"Error: {tok_or_err}\n")
+            return 1
+
+        def _prog(rel_path: str, idx: int, count: int, done_b: int, tot_b: int, speed_bps: float) -> None:
+            pct = 100.0 if tot_b == 0 else (done_b * 100.0 / tot_b)
+            sys.stdout.write(
+                f"\r[{idx}/{count}] {pct:5.1f}% ({xfer.fmt_bytes(done_b)}/{xfer.fmt_bytes(tot_b)}, {xfer.fmt_bytes(int(speed_bps))}/s) {rel_path[:40]}"
+            )
+            sys.stdout.flush()
+
+        ok, msg = xfer.run_send_offer(
+            entries,
+            tok_or_err,
+            notify_offer=xfer.dbus_notify_transfer_offer,
+            cancel_event=cancel_event,
+            on_progress=_prog,
+        )
+        sys.stdout.write("\n")
+        print(msg)
+        return 0 if ok else 1
+    finally:
+        if woke_link:
+            try:
+                xfer.dbus_release_transfer_link()
+            except Exception:
+                pass
+
+
+def _load_app_icon():
+    from PySide6.QtGui import QIcon  # noqa: E402
+
+    icon = QIcon()
+    for base in (Path("/usr/share/icons/hicolor"), SCRIPT_DIR / "icons/hicolor"):
+        added = False
+        for sz in (48, 64, 128, 256):
+            p = base / f"{sz}x{sz}/apps/opd-netshare.png"
+            if p.is_file():
+                icon.addFile(str(p))
+                added = True
+        if added:
+            return icon
+    return QIcon.fromTheme("opd-netshare")
+
+
+def _run_native_kde_job(entries: list[xfer.SendEntry], job: xfer.KdeJobView, cancel_event: threading.Event) -> int:
+    total_bytes = sum(e.size for e in entries)
+    count = len(entries)
+    first_name = entries[0].rel_path
+    woke_link = False
+    try:
+        job.update(
+            title="正在发送到手机",
+            info_message="正在检查手机 P2P 连接...",
+            percent=0,
+            speed_bps=0,
+            processed_bytes=0,
+            total_bytes=total_bytes,
+            processed_files=0,
+            total_files=count,
+            label1="文件",
+            value1=first_name,
+            label2="目标",
+            value2="手机 (Download/OPD-NetShare)",
+        )
+        ok_link, tok_or_err, _peer_ip, woke_link = _await_transfer_link(
+            cancel_event,
+            lambda msg: job.update(info_message=msg),
+        )
+        if not ok_link:
+            if cancel_event.is_set():
+                job.terminate(1, "")
+            else:
+                job.terminate(100, tok_or_err)
+            return 1
+
+        job.update(info_message=f"正在发送 {count} 个文件")
+
+        def _prog_native(rel_path: str, idx: int, cnt: int, done_b: int, tot_b: int, speed_bps: float) -> None:
+            pct = 100 if tot_b == 0 else min(100, int(done_b * 100 / tot_b))
+            job.update(
+                percent=pct,
+                speed_bps=speed_bps,
+                processed_bytes=done_b,
+                total_bytes=tot_b,
+                processed_files=max(0, idx - 1),
+                total_files=cnt,
+                label1="文件",
+                value1=rel_path,
+            )
+
+        ok, msg = xfer.run_send_offer(
+            entries,
+            tok_or_err,
+            notify_offer=xfer.dbus_notify_transfer_offer,
+            cancel_event=cancel_event,
+            on_progress=_prog_native,
+        )
+        if cancel_event.is_set():
+            job.terminate(1, "")
+            return 1
+        if ok:
+            job.update(
+                percent=100,
+                speed_bps=0,
+                processed_bytes=total_bytes,
+                total_bytes=total_bytes,
+                processed_files=count,
+                total_files=count,
+            )
+            job.terminate(0, "")
+            return 0
+        job.terminate(100, msg)
+        return 1
+    except Exception as exc:
+        if cancel_event.is_set():
+            job.terminate(1, "")
+        else:
+            job.terminate(100, str(exc))
+        return 1
+    finally:
+        if woke_link:
+            try:
+                xfer.dbus_release_transfer_link()
+            except Exception:
+                pass
+
+
+def _run_qt_fallback_dialog(entries: list[xfer.SendEntry], app) -> int:
+    from PySide6.QtCore import QObject, QTimer, Signal  # noqa: E402
+    from PySide6.QtWidgets import (  # noqa: E402
+        QDialog,
+        QHBoxLayout,
+        QLabel,
+        QProgressBar,
+        QPushButton,
+        QVBoxLayout,
+    )
+
+    total_bytes = sum(e.size for e in entries)
+
+    class Bridge(QObject):
+        status_changed = Signal(str)
+        progress_changed = Signal(str, int, int, int, int, float)
+        finished = Signal(bool, str)
+
+    bridge = Bridge()
+    cancel_event = threading.Event()
+
+    dlg = QDialog()
+    dlg.setWindowTitle("发送到手机 - OPD NetShare")
+    if not app.windowIcon().isNull():
+        dlg.setWindowIcon(app.windowIcon())
+    dlg.resize(460, 210)
+
+    layout = QVBoxLayout(dlg)
+    summary_lbl = QLabel(f"共 {len(entries)} 个文件，总大小 {xfer.fmt_bytes(total_bytes)}")
+    summary_lbl.setWordWrap(True)
+    layout.addWidget(summary_lbl)
+
+    status_lbl = QLabel("正在检查手机 P2P 连接...")
+    status_lbl.setWordWrap(True)
+    layout.addWidget(status_lbl)
+
+    pbar = QProgressBar()
+    pbar.setRange(0, 100)
+    pbar.setValue(0)
+    layout.addWidget(pbar)
+
+    detail_lbl = QLabel("")
+    detail_lbl.setWordWrap(True)
+    layout.addWidget(detail_lbl)
+
+    btn_row = QHBoxLayout()
+    btn_row.addStretch()
+    action_btn = QPushButton("取消")
+    btn_row.addWidget(action_btn)
+    layout.addLayout(btn_row)
+
+    state = {"done": False}
+
+    def _on_btn() -> None:
+        if state["done"]:
+            dlg.accept()
+        else:
+            cancel_event.set()
+            action_btn.setEnabled(False)
+            status_lbl.setText("正在取消...")
+
+    action_btn.clicked.connect(_on_btn)
+
+    def _on_reject() -> None:
+        if not state["done"]:
+            cancel_event.set()
+
+    dlg.rejected.connect(_on_reject)
+
+    def _on_progress(rel_path: str, idx: int, count: int, done_b: int, tot_b: int, bps: float) -> None:
+        pct = 100 if tot_b == 0 else min(100, int(done_b * 100 / tot_b))
+        pbar.setValue(pct)
+        status_lbl.setText(f"正在发送 ({idx}/{count}): {rel_path}")
+        detail_lbl.setText(f"{xfer.fmt_bytes(done_b)} / {xfer.fmt_bytes(tot_b)}  ·  {xfer.fmt_bytes(int(bps))}/s")
+
+    def _on_finished(ok: bool, msg: str) -> None:
+        state["done"] = True
+        action_btn.setEnabled(True)
+        action_btn.setText("关闭")
+        if ok:
+            pbar.setValue(100)
+            status_lbl.setText("发送完成")
+            detail_lbl.setText(msg)
+            _notify_desktop("已发送到手机", msg)
+            QTimer.singleShot(1500, dlg.accept)
+        else:
+            status_lbl.setText("发送未完成")
+            detail_lbl.setText(msg)
+            _notify_desktop("发送到手机失败", msg)
+
+    bridge.status_changed.connect(status_lbl.setText)
+    bridge.progress_changed.connect(_on_progress)
+    bridge.finished.connect(_on_finished)
+
+    def _worker() -> None:
+        woke_link = False
+        try:
+            ok_link, tok_or_err, _peer_ip, woke_link = _await_transfer_link(
+                cancel_event,
+                bridge.status_changed.emit,
+            )
+            if not ok_link:
+                bridge.finished.emit(False, tok_or_err)
+                return
+
+            ok, msg = xfer.run_send_offer(
+                entries,
+                tok_or_err,
+                notify_offer=xfer.dbus_notify_transfer_offer,
+                cancel_event=cancel_event,
+                on_progress=bridge.progress_changed.emit,
+            )
+            bridge.finished.emit(ok, msg)
+        except Exception as exc:
+            bridge.finished.emit(False, str(exc))
+        finally:
+            if woke_link:
+                try:
+                    xfer.dbus_release_transfer_link()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    dlg.exec()
+    return 0
+
+
+def _run_gui(paths: list[Path]) -> int:
+    app = None
+    if not paths:
+        from PySide6.QtWidgets import QApplication, QFileDialog  # noqa: E402
+
+        app = QApplication(sys.argv)
+        app.setApplicationName("opd-netshare")
+        app.setApplicationDisplayName("OPD 跨设备文件传输")
+        app.setDesktopFileName("opd-netshare")
+        icon = _load_app_icon()
+        if not icon.isNull():
+            app.setWindowIcon(icon)
+        selected, _ = QFileDialog.getOpenFileNames(None, "选择要发送到手机的文件")
+        if not selected:
+            return 0
+        paths = [Path(p) for p in selected]
+
+    try:
+        entries = xfer.collect_send_entries(paths)
+    except ValueError as exc:
+        if app is None:
+            from PySide6.QtWidgets import QApplication  # noqa: E402
+
+            app = QApplication(sys.argv)
+        from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+        QMessageBox.warning(None, "无法发送", str(exc))
+        return 1
+
+    # Prefer KDE Plasma native task/notification progress widget (same as Dolphin copy).
+    cancel_event = threading.Event()
+    job = xfer.KdeJobView(start_loop=True)
+    if job.start(
+        desktop_entry="opd-netshare",
+        title="正在发送到手机",
+        killable=True,
+        immediate=True,
+        on_cancel=cancel_event.set,
+    ):
+        return _run_native_kde_job(entries, job, cancel_event)
+
+    # Fallback Qt dialog if Plasma JobViewServerV2 is unavailable.
+    if app is None:
+        from PySide6.QtWidgets import QApplication  # noqa: E402
+
+        app = QApplication(sys.argv)
+        app.setApplicationName("opd-netshare")
+        app.setApplicationDisplayName("OPD 跨设备文件传输")
+        app.setDesktopFileName("opd-netshare")
+        icon = _load_app_icon()
+        if not icon.isNull():
+            app.setWindowIcon(icon)
+    return _run_qt_fallback_dialog(entries, app)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Send files to paired phone over OPD NetShare P2P link")
+    parser.add_argument("--no-gui", action="store_true", help="Run in terminal without Qt GUI")
+    parser.add_argument("paths", nargs="*", help="Files or directories to send")
+    args = parser.parse_args(argv[1:])
+    path_objs = [Path(p) for p in args.paths]
+    if args.no_gui:
+        return _run_cli(path_objs)
+    return _run_gui(path_objs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

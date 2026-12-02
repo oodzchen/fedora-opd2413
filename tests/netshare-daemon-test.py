@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import socket
 import sys
 import threading
@@ -344,6 +345,87 @@ class NetShareDaemonTests(unittest.TestCase):
             d._on_sta_disconnected_work()
             d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
             timeout_add.assert_called_once()
+
+    def test_derive_transfer_token_and_dbus_methods(self) -> None:
+        self.assertEqual(mod.derive_transfer_token(""), "")
+        tok = mod.derive_transfer_token("abc123")
+        self.assertEqual(len(tok), 64)
+
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.mode = "auto"
+        d.state = "idle"
+        d.allowed_peers = ["AA:BB:CC:DD:EE:FF"]
+        d.session_token = "sess-tok"
+        d.peer_ip = "192.168.49.113"
+        d.ctrl_upgraded = True
+        fake_sock = mock.Mock()
+        d.ctrl_sock = fake_sock
+        d.rfcomm_sock = None
+        d.transfer_hold_until = 0.0
+        d._schedule_eval = mock.Mock()
+        d._emit_status = mock.Mock()
+
+        def call_dbus(method: str, *args):
+            inv = mock.Mock()
+            params = None if not args else mock.Mock(unpack=lambda: args)
+            d._on_main_call(None, None, None, None, method, params, inv)
+            inv.return_value.assert_called_once()
+            return inv.return_value.call_args[0][0].unpack()
+
+        # RequestTransferLink activates hold and schedules eval
+        ok, msg = call_dbus("RequestTransferLink", 90)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "connecting")
+        self.assertGreater(d.transfer_hold_until, mod.time.monotonic())
+        d._schedule_eval.assert_called_once()
+
+        # ReleaseTransferLink trims hold window
+        (rel_ok,) = call_dbus("ReleaseTransferLink")
+        self.assertTrue(rel_ok)
+        self.assertLessEqual(d.transfer_hold_until, mod.time.monotonic() + 15.5)
+
+        # GetTransferInfo + NotifyTransferOffer when connected
+        d.state = "connected"
+        conn, pip, xtok, cport = call_dbus("GetTransferInfo")
+        self.assertTrue(conn)
+        self.assertEqual(pip, "192.168.49.113")
+        self.assertEqual(xtok, mod.derive_transfer_token("sess-tok"))
+        self.assertEqual(cport, mod.CTRL_PORT)
+
+        off_ok, off_msg = call_dbus("NotifyTransferOffer", "offer_12345678", 24500, 2, 1024, "a.txt")
+        self.assertTrue(off_ok, off_msg)
+        fake_sock.sendall.assert_called_once()
+        sent_json = json.loads(fake_sock.sendall.call_args[0][0].decode("utf-8"))
+        self.assertEqual(sent_json["cmd"], "transfer_offer")
+        self.assertEqual(sent_json["id"], "offer_12345678")
+        self.assertEqual(sent_json["port"], 24500)
+
+    def test_apply_peer_route_transfer_only_keeps_wlp_route(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.ap_lock = threading.RLock()
+        d.wpas_proc = object()
+        d.mode = "auto"
+        d.wlp_has_def = True
+        d.wlp_net_ok = True
+        d.transfer_hold_until = mod.time.monotonic() + 120.0
+        d.active_metric = 0
+        d.freq = 5220
+        d.requested_freq = 5220
+        d.last_wlp_5g_freq = None
+        d.failed_freqs = {}
+        d.p2p_v6_ip = ""
+        d.p2p_v6_ll = ""
+        d._unregister_adv = mock.Mock()
+        d._emit_status = mock.Mock()
+
+        with mock.patch.object(mod, "run_cmd") as run_cmd_mock:
+            d._apply_peer_route("192.168.49.113")
+
+        self.assertEqual(d.state, "connected")
+        self.assertEqual(d.active_metric, 0)
+        run_cmd_mock.assert_not_called()
 
 
 if __name__ == "__main__":
