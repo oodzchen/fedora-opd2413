@@ -302,7 +302,7 @@ def pick_ap_candidates(
     def add_pref_and_defaults() -> None:
         if preferred_5g is not None and preferred_5g >= 5000 and preferred_5g in allowed_5g:
             add(preferred_5g)
-        for f in (5745, 5180):
+        for f in (5220, 5240, 5785):
             if f in allowed_5g:
                 add(f)
 
@@ -442,14 +442,21 @@ class NetShareDaemon:
                         self.allowed_peers.append(mac)
                 except ValueError:
                     pass
+        last_5g_raw = str(sec.get("last_5g_freq", "")).strip()
+        if last_5g_raw.isdigit():
+            val = int(last_5g_raw)
+            if val in FREQ_80_MAP or val == 5825:
+                self.last_wlp_5g_freq = val
 
     def save_config(self) -> None:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         cp = configparser.ConfigParser()
+        last_5g = getattr(self, "last_wlp_5g_freq", None)
         cp["netshare"] = {
             "mode": self.mode,
             "auto_power_bt": "true" if self.auto_power_bt else "false",
             "allowed_peers": ",".join(self.allowed_peers),
+            "last_5g_freq": str(last_5g) if last_5g else "",
         }
         tmp = CONFIG_PATH.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as fh:
@@ -829,22 +836,28 @@ class NetShareDaemon:
                     daemon=True,
                 ).start()
 
-                deadline = time.monotonic() + 8.0
+                now = time.monotonic()
+                deadline = now + 8.0
+                iw_fallback_at = now + 3.0
+                ap_enabled_at = 0.0
                 ap_up = False
                 actual_freq: int | None = None
                 while time.monotonic() < deadline:
                     if self.wpas_proc.poll() is not None:
                         raise RuntimeError("wpa_supplicant exited unexpectedly")
                     ap_ready_event.wait(timeout=min(0.15, max(0.0, deadline - time.monotonic())))
-                    info = run_cmd(["iw", "dev", AP_IFACE, "info"])
-                    if "type AP" in info.stdout and "channel " in info.stdout:
-                        m = re.search(r"channel\s+\d+\s+\((\d+)\s+MHz\)", info.stdout)
-                        if m:
-                            actual_freq = int(m.group(1))
-                        ap_up = True
-                        break
-                    if ap_ready_event.is_set():
-                        time.sleep(0.03)
+                    if ap_ready_event.is_set() and ap_enabled_at == 0.0:
+                        ap_enabled_at = time.monotonic()
+                    if ap_ready_event.is_set() or time.monotonic() >= iw_fallback_at:
+                        info = run_cmd(["iw", "dev", AP_IFACE, "info"])
+                        if "type AP" in info.stdout and "channel " in info.stdout:
+                            m = re.search(r"channel\s+\d+\s+\((\d+)\s+MHz\)", info.stdout)
+                            if m:
+                                actual_freq = int(m.group(1))
+                            ap_up = True
+                            break
+                        if ap_ready_event.is_set():
+                            time.sleep(0.03)
                 if not ap_up:
                     raise RuntimeError("Timed out waiting for p2p0 AP enable")
                 if actual_freq is not None and actual_freq != self.freq:
@@ -882,6 +895,10 @@ class NetShareDaemon:
                 text=True,
             )
             threading.Thread(target=self._watch_dnsmasq, args=(self.dnsmasq_proc,), daemon=True).start()
+            if ap_enabled_at > 0.0:
+                rem = 0.18 - (time.monotonic() - ap_enabled_at)
+                if rem > 0.0:
+                    time.sleep(rem)
             log(f"Started AP {self.ssid} on {AP_IFACE} freq={self.freq} MHz")
 
     def _drain_proc_log(
@@ -896,7 +913,7 @@ class NetShareDaemon:
             s = line.rstrip()
             if s:
                 log(f"{tag}: {s}")
-                if ready_event is not None and ("AP-ENABLED" in s or "AP-DISABLED" in s):
+                if ready_event is not None and "AP-ENABLED" in s:
                     ready_event.set()
                 if "AP-STA-DISCONNECTED" in s and hasattr(self, "_on_sta_disconnected_cb"):
                     GLib.idle_add(self._on_sta_disconnected_cb)
@@ -1066,10 +1083,19 @@ class NetShareDaemon:
             run_cmd(["resolvectl", "dns", AP_IFACE, *dns_servers])
             run_cmd(["resolvectl", "default-route", AP_IFACE, "true"])
 
+        persist_freq = False
         with self.lock:
             self.state = "connected"
             self.station_missing_ticks = 0
             self.last_error = ""
+            if self.freq >= 5000 and self.freq != getattr(self, "last_wlp_5g_freq", None):
+                self.last_wlp_5g_freq = self.freq
+                persist_freq = (os.geteuid() == 0 and hasattr(self, "allowed_peers"))
+        if persist_freq:
+            try:
+                self.save_config()
+            except OSError:
+                pass
         self._unregister_adv()
         log(f"Connected via phone {peer_ip} (metric={metric}{v6_summary})")
         self._emit_status()

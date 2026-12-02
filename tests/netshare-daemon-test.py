@@ -24,7 +24,11 @@ loader.exec_module(mod)
 
 class NetShareDaemonTests(unittest.TestCase):
     def test_pick_ap_candidates_peer_sta_freq(self) -> None:
-        allowed = {5180, 5240, 5745}
+        allowed = {5180, 5220, 5240, 5745, 5785}
+        self.assertEqual(
+            mod.pick_ap_candidates(None, allowed),
+            [5220, 5240, 5785, 2462],
+        )
         self.assertEqual(
             mod.pick_ap_candidates(None, allowed, preferred_5g=5745, peer_sta_freq=5240),
             [5240, 2462],
@@ -187,7 +191,7 @@ class NetShareDaemonTests(unittest.TestCase):
         d._emit_status = mock.Mock()
 
         with mock.patch.object(mod, "get_wlp1s0_freq", return_value=None), mock.patch.object(
-            mod, "get_ap_allowed_5g_freqs", return_value={5180, 5200, 5240}
+            mod, "get_ap_allowed_5g_freqs", return_value={5180, 5200}
         ):
             d._handle_peer_p2p_failed(rfcomm_sock, "AA:BB:CC:DD:EE:FF", failed_freq=5200, sta_freq=0)
 

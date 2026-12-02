@@ -209,6 +209,13 @@ get_sta_freq() {
             return 0
         fi
     fi
+    if command -v dumpsys >/dev/null 2>&1; then
+        f="$(dumpsys wifi 2>/dev/null | sed -n 's/.*mWifiInfo .*Frequency: \([0-9][0-9]*\)MHz.*/\1/p' | head -n1)"
+        if [ -n "$f" ] && [ "$f" -ge 2400 ] 2>/dev/null; then
+            echo "$f"
+            return 0
+        fi
+    fi
     return 1
 }
 
