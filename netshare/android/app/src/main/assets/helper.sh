@@ -240,16 +240,23 @@ v4_rules_maybe_dirty() {
     return 1
 }
 
+ensure_p2p_local_rule() {
+    while ip rule del pref 9996 >/dev/null 2>&1; do :; done
+    ip rule add pref 9996 to 192.168.49.0/24 lookup main
+}
+
 apply_nat() {
     p2p_if="$1"
     upstream_req="$2"
 
     resolved="$(resolve_upstream "$upstream_req" || true)"
     if [ -z "$resolved" ]; then
-        # No physical upstream yet: keep P2P link alive without stale NAT rules
+        # No physical upstream yet: keep P2P link and local control reachable without stale NAT rules
         if v4_rules_maybe_dirty; then
             clear_rules_and_chains
         fi
+        : > "$STATE_V4_DIRTY"
+        ensure_p2p_local_rule
         echo "none" > "$STATE_OUT_IF"
         echo "" > "$STATE_TABLE"
         echo "none"

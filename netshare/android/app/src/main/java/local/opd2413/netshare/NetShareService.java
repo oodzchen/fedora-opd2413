@@ -33,6 +33,7 @@ import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.TransportInfo;
 import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -51,6 +52,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -71,6 +75,9 @@ public class NetShareService extends Service {
     private static final int BLE_SCAN_REQ_CODE = 2414;
     private static final long RFCOMM_CONNECT_TIMEOUT_MS = 12_000L;
     private static final long BUSY_LOG_INTERVAL_MS = 10_000L;
+    private static final int TCP_CONNECT_TIMEOUT_MS = 4_000;
+    private static final int TCP_READ_TIMEOUT_MS = 16_000;
+    private static final long[] RECONNECT_DELAYS_MS = {3_000L, 8_000L, 16_000L, 30_000L};
 
     private static final Pattern SAFE_TOKEN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
     private static final Pattern SAFE_PSK = Pattern.compile("^[A-Za-z0-9._-]{8,63}$");
@@ -88,6 +95,7 @@ public class NetShareService extends Service {
     private ConnectivityManager connManager;
     private NotificationManager notifManager;
     private PowerManager powerManager;
+    private WifiManager wifiManager;
 
     private final Object netLock = new Object();
     private final Object writerLock = new Object();
@@ -113,6 +121,11 @@ public class NetShareService extends Service {
     private volatile long lastBusyLogMs = 0L;
     private volatile String lastCompanionObservedMac = "";
     private volatile BluetoothSocket activeSocket = null;
+    private volatile Socket activeTcpSocket = null;
+    private volatile boolean tcpUpgraded = false;
+    private volatile boolean userRequestedDisconnect = false;
+    private volatile int reconnectAttempt = 0;
+    private Runnable pendingReconnectTask = null;
     private volatile OutputStreamWriter activeWriter = null;
     private String helperPath = "";
     private final Runnable stopBurstScanTask = this::stopBurstBleScan;
@@ -135,9 +148,14 @@ public class NetShareService extends Service {
             if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
                 int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (st == BluetoothAdapter.STATE_OFF || st == BluetoothAdapter.STATE_TURNING_OFF) {
-                    log("蓝牙已关闭，停止 BLE 扫描");
+                    cancelPendingReconnect();
                     stopBleScan();
-                    closeActiveSocket();
+                    if (tcpUpgraded && p2pActive) {
+                        log("蓝牙已关闭，但 P2P TCP 控制通道已独立运行，保持当前共享");
+                    } else {
+                        log("蓝牙已关闭，停止 BLE 扫描");
+                        closeActiveSocket();
+                    }
                 } else if (st == BluetoothAdapter.STATE_ON) {
                     log("蓝牙已开启，恢复检查监听");
                     lastAttemptMs = 0L;
@@ -162,6 +180,7 @@ public class NetShareService extends Service {
                         }
                     } else if (bond == BluetoothDevice.BOND_NONE) {
                         lastAttemptMs = 0L;
+                        cancelPendingReconnect();
                         log("目标蓝牙配对已解除 (" + mac + ")");
                         closeActiveSocket();
                         if (NetSharePrefs.isEnabled(NetShareService.this) && !isSessionBusy()) {
@@ -284,6 +303,8 @@ public class NetShareService extends Service {
             return;
         }
         lastAttemptMs = now;
+        userRequestedDisconnect = false;
+        cancelPendingReconnect();
         connecting = true;
         stopBurstBleScan();
         updateStatus(NetSharePrefs.STATE_CONNECTING, "发现平板唤醒广播，正在建立控制通道...", "", "");
@@ -300,6 +321,7 @@ public class NetShareService extends Service {
         connManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
 
         createNotificationChannel();
         helperPath = extractHelper();
@@ -400,6 +422,7 @@ public class NetShareService extends Service {
 
     @Override
     public void onDestroy() {
+        cancelPendingReconnect();
         try {
             unregisterReceiver(btStateReceiver);
         } catch (Exception ignored) {
@@ -431,7 +454,55 @@ public class NetShareService extends Service {
     }
 
     private boolean isSessionBusy() {
-        return connecting || p2pActive || activeSocket != null;
+        return connecting || p2pActive || activeSocket != null || activeTcpSocket != null;
+    }
+
+    private synchronized void cancelPendingReconnect() {
+        if (pendingReconnectTask != null) {
+            mainHandler.removeCallbacks(pendingReconnectTask);
+            pendingReconnectTask = null;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private synchronized void scheduleDirectReconnect() {
+        cancelPendingReconnect();
+        if (!NetSharePrefs.isEnabled(this) || userRequestedDisconnect || isSessionBusy()) {
+            return;
+        }
+        int idx = reconnectAttempt;
+        if (idx < 0 || idx >= RECONNECT_DELAYS_MS.length) {
+            return;
+        }
+        long delayMs = RECONNECT_DELAYS_MS[idx];
+        reconnectAttempt = idx + 1;
+        Runnable task = () -> {
+            synchronized (NetShareService.this) {
+                pendingReconnectTask = null;
+            }
+            if (!NetSharePrefs.isEnabled(NetShareService.this)
+                    || userRequestedDisconnect
+                    || isSessionBusy()
+                    || !hasBtPermissions()
+                    || btAdapter == null
+                    || !btAdapter.isEnabled()) {
+                return;
+            }
+            String targetMac = NetSharePrefs.getTargetMac(NetShareService.this);
+            if (targetMac.isEmpty()) {
+                return;
+            }
+            try {
+                BluetoothDevice dev = btAdapter.getRemoteDevice(targetMac);
+                if (dev.getBondState() == BluetoothDevice.BOND_BONDED) {
+                    log("主动探测重连平板 (#" + (idx + 1) + "): " + targetMac);
+                    handleMatchedDevice(dev);
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        };
+        pendingReconnectTask = task;
+        mainHandler.postDelayed(task, delayMs);
     }
 
     private boolean hasBtPermissions() {
@@ -994,10 +1065,128 @@ public class NetShareService extends Service {
         return 0;
     }
 
+    private void sendPong(OutputStreamWriter w) {
+        if (w == null) {
+            return;
+        }
+        try {
+            writeJsonLine(w, new JSONObject().put("event", "pong"));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Upgrade control channel from Bluetooth RFCOMM to P2P LAN TCP so BT jitter cannot kill Wi-Fi P2P.
+     * Throws on initial connect/auth failure (caller falls back to RFCOMM); returns true on clean stop.
+     */
+    private boolean upgradeAndRunTcpControl(
+            BluetoothSocket rfcommSock,
+            String gw,
+            int ctrlPort,
+            String ctrlToken,
+            String ip,
+            String outIf,
+            String v6Ll,
+            String v6Ip,
+            String v6Out
+    ) throws Exception {
+        Socket tcpSock = new Socket();
+        try {
+            tcpSock.setTcpNoDelay(true);
+            tcpSock.setKeepAlive(true);
+            try {
+                tcpSock.bind(new InetSocketAddress(InetAddress.getByName(ip), 0));
+            } catch (Exception ignored) {
+            }
+            tcpSock.connect(new InetSocketAddress(gw, ctrlPort), TCP_CONNECT_TIMEOUT_MS);
+            tcpSock.setSoTimeout(4_000);
+
+            BufferedReader tcpIn = new BufferedReader(
+                    new InputStreamReader(tcpSock.getInputStream(), StandardCharsets.UTF_8));
+            OutputStreamWriter tcpOut = new OutputStreamWriter(tcpSock.getOutputStream(), StandardCharsets.UTF_8);
+
+            JSONObject auth = new JSONObject();
+            auth.put("event", "auth");
+            auth.put("token", ctrlToken);
+            auth.put("ip", ip);
+            auth.put("upstream", outIf);
+            auth.put("v6_ll", v6Ll);
+            auth.put("v6_ip", v6Ip);
+            auth.put("v6_out", v6Out);
+            writeJsonLine(tcpOut, auth);
+
+            String ackLine = tcpIn.readLine();
+            if (ackLine == null) {
+                throw new IOException("TCP auth closed before auth_ok");
+            }
+            JSONObject ackObj = new JSONObject(ackLine.trim());
+            if (!"auth_ok".equals(ackObj.optString("cmd", ""))) {
+                throw new IOException("Unexpected TCP auth response: " + ackLine);
+            }
+
+            tcpSock.setSoTimeout(TCP_READ_TIMEOUT_MS);
+            activeTcpSocket = tcpSock;
+            tcpUpgraded = true;
+            activeWriter = tcpOut;
+            log("控制通道已升级至 P2P TCP (" + gw + ":" + ctrlPort + ")，解除蓝牙长连接依赖");
+
+            if (activeSocket == rfcommSock) {
+                activeSocket = null;
+            }
+            if (rfcommSock != null) {
+                try {
+                    rfcommSock.close();
+                } catch (IOException ignored) {
+                }
+            }
+
+            String line;
+            while (true) {
+                try {
+                    line = tcpIn.readLine();
+                } catch (SocketTimeoutException timeout) {
+                    log("P2P TCP 心跳超时，准备重建会话");
+                    return false;
+                }
+                if (line == null) {
+                    log("P2P TCP 控制通道已断开");
+                    return false;
+                }
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                JSONObject obj;
+                try {
+                    obj = new JSONObject(trimmed);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String cmd = obj.optString("cmd", "");
+                if ("ping".equals(cmd)) {
+                    sendPong(tcpOut);
+                } else if ("stop".equals(cmd)) {
+                    log("收到平板停止指令，正在释放 P2P 共享");
+                    return true;
+                }
+            }
+        } finally {
+            tcpUpgraded = false;
+            if (activeTcpSocket == tcpSock) {
+                activeTcpSocket = null;
+            }
+            try {
+                tcpSock.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private void runRfcommSession(BluetoothDevice dev) {
         BluetoothSocket sock = null;
         PowerManager.WakeLock wl = null;
+        WifiManager.WifiLock wifiLock = null;
         boolean everConnected = false;
         boolean helperTouched = false;
         boolean cleanStop = false;
@@ -1088,6 +1277,9 @@ public class NetShareService extends Service {
                     String ssid = obj.optString("ssid", "");
                     String psk = obj.optString("psk", "");
                     int freq = obj.optInt("freq", 2462);
+                    String gw = obj.optString("gw", "192.168.49.1");
+                    int ctrlPort = obj.optInt("ctrl_port", 0);
+                    String ctrlToken = obj.optString("ctrl_token", "");
                     String tabletLlRaw = obj.optString("v6_ll", "");
                     String tabletLl = SAFE_V6.matcher(tabletLlRaw).matches() ? tabletLlRaw : "none";
                     if (!SAFE_TOKEN.matcher(ssid).matches()
@@ -1095,6 +1287,9 @@ public class NetShareService extends Service {
                             || freq < 2412 || freq > 5885) {
                         log("收到非法 AP 凭据，拒绝拉起");
                         break;
+                    }
+                    if (!gw.startsWith("192.168.49.")) {
+                        gw = "192.168.49.1";
                     }
                     if (wl != null) {
                         wl.acquire(35_000L);
@@ -1169,6 +1364,18 @@ public class NetShareService extends Service {
                     activeV6Ip = v6Ip;
                     p2pActive = true;
                     everConnected = true;
+                    reconnectAttempt = 0;
+                    cancelPendingReconnect();
+
+                    if (wifiManager != null && wifiLock == null) {
+                        try {
+                            wifiLock = wifiManager.createWifiLock(
+                                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "opd:netshare:wifi");
+                            wifiLock.setReferenceCounted(false);
+                            wifiLock.acquire();
+                        } catch (Exception ignored) {
+                        }
+                    }
 
                     updateStatus(
                             NetSharePrefs.STATE_CONNECTED,
@@ -1186,8 +1393,18 @@ public class NetShareService extends Service {
                     reply.put("v6_ip", v6Ip);
                     reply.put("v6_out", v6Out);
                     writeJsonLine(writer, reply);
+
+                    if (ctrlPort > 0 && ctrlPort <= 65535 && !ctrlToken.isEmpty()) {
+                        try {
+                            cleanStop = upgradeAndRunTcpControl(
+                                    sock, gw, ctrlPort, ctrlToken, ip, outIf, v6Ll, v6Ip, v6Out);
+                            break;
+                        } catch (Exception tcpEx) {
+                            log("P2P TCP 控制通道升级失败，继续保持蓝牙 RFCOMM: " + tcpEx.getMessage());
+                        }
+                    }
                 } else if ("ping".equals(cmd)) {
-                    // Keepalive received from daemon
+                    sendPong(writer);
                 } else if ("stop".equals(cmd)) {
                     cleanStop = true;
                     log("收到平板停止指令，正在释放 P2P 共享");
@@ -1195,7 +1412,9 @@ public class NetShareService extends Service {
                 }
             }
         } catch (Exception e) {
-            log("RFCOMM 会话结束: " + (e.getMessage() == null ? "已断开" : e.getMessage()));
+            if (!tcpUpgraded) {
+                log("RFCOMM 会话结束: " + (e.getMessage() == null ? "已断开" : e.getMessage()));
+            }
         } finally {
             if (connectTimeout != null) {
                 mainHandler.removeCallbacks(connectTimeout);
@@ -1209,13 +1428,24 @@ public class NetShareService extends Service {
                 } catch (Exception ignored) {
                 }
             }
-            if (cleanStop) {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                try {
+                    wifiLock.release();
+                } catch (Exception ignored) {
+                }
+            }
+            if (cleanStop || userRequestedDisconnect) {
                 lastAttemptMs = 0L;
-            } else if (!everConnected) {
-                // Allow prompt retry on handshake failure without 4s lockout (2s anti-spin floor)
+                reconnectAttempt = 0;
+            } else {
+                // Allow prompt retry on handshake failure or unexpected drop (2s anti-spin floor)
                 lastAttemptMs = SystemClock.elapsedRealtime() - 2_000L;
+                if (everConnected) {
+                    reconnectAttempt = 0;
+                }
             }
             connecting = false;
+            tcpUpgraded = false;
             lastBusyLogMs = 0L;
             p2pActive = false;
             activeP2pIp = "";
@@ -1225,6 +1455,14 @@ public class NetShareService extends Service {
             activeV6Ip = "";
             activeTabletLl = "none";
             activeWriter = null;
+            Socket tcpSock = activeTcpSocket;
+            activeTcpSocket = null;
+            if (tcpSock != null) {
+                try {
+                    tcpSock.close();
+                } catch (IOException ignored) {
+                }
+            }
             activeSocket = null;
             if (sock != null) {
                 try {
@@ -1247,15 +1485,21 @@ public class NetShareService extends Service {
             }
 
             if (NetSharePrefs.isEnabled(this)) {
-                final boolean fastRetry = !everConnected && !cleanStop;
+                final boolean shouldReconnect = !cleanStop && !userRequestedDisconnect;
+                userRequestedDisconnect = false;
                 mainHandler.post(() -> {
                     if (NetSharePrefs.isEnabled(NetShareService.this) && !isSessionBusy()) {
-                        startBleScan();
-                        if (fastRetry) {
-                            startBurstBleScan(10_000L);
+                        if (shouldReconnect) {
+                            restartBleScanAndBurst();
+                            scheduleDirectReconnect();
+                        } else {
+                            stopBleScan();
+                            startBleScan();
                         }
                     }
                 });
+            } else {
+                userRequestedDisconnect = false;
             }
         }
     }
@@ -1268,20 +1512,37 @@ public class NetShareService extends Service {
             } catch (IOException ignored) {
             }
         }
+        Socket tcpSock = activeTcpSocket;
+        if (tcpSock != null) {
+            try {
+                tcpSock.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private void disconnectCurrentSessionOnly() {
+        userRequestedDisconnect = true;
+        cancelPendingReconnect();
         netExecutor.execute(() -> {
-            BluetoothSocket sock = activeSocket;
-            if (sock != null) {
+            OutputStreamWriter w = activeWriter;
+            if (w != null) {
                 try {
-                    OutputStreamWriter w = new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8);
-                    w.write("{\"event\":\"stop_request\"}\n");
-                    w.flush();
-                } catch (IOException ignored) {
+                    writeJsonLine(w, new JSONObject("{\"event\":\"stop_request\"}"));
+                } catch (Exception ignored) {
                 }
-                closeActiveSocket();
+            } else {
+                BluetoothSocket sock = activeSocket;
+                if (sock != null) {
+                    try {
+                        OutputStreamWriter sw = new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8);
+                        sw.write("{\"event\":\"stop_request\"}\n");
+                        sw.flush();
+                    } catch (IOException ignored) {
+                    }
+                }
             }
+            closeActiveSocket();
         });
     }
 

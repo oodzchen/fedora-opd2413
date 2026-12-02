@@ -169,6 +169,178 @@ class NetShareDaemonTests(unittest.TestCase):
         self.assertTrue(ev.is_set())
         self.assertIn("--no-ping", DAEMON_PATH.read_text(encoding="utf-8"))
 
+    def test_p2p_failed_cools_both_requested_and_shifted_freq(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "force"
+        d.state = "advertising"
+        d.freq = 5200
+        d.requested_freq = 5180
+        d.last_wlp_5g_freq = None
+        d.failed_freqs = {}
+        rfcomm_sock = mock.Mock()
+        d.rfcomm_sock = rfcomm_sock
+        d._stop_ap_and_routes = mock.Mock()
+        d._start_ap = mock.Mock()
+        d._send_start_payload = mock.Mock()
+        d._emit_status = mock.Mock()
+
+        with mock.patch.object(mod, "get_wlp1s0_freq", return_value=None), mock.patch.object(
+            mod, "get_ap_allowed_5g_freqs", return_value={5180, 5200, 5240}
+        ):
+            d._handle_peer_p2p_failed(rfcomm_sock, "AA:BB:CC:DD:EE:FF", failed_freq=5200, sta_freq=0)
+
+        self.assertIn(5180, d.failed_freqs)
+        self.assertIn(5200, d.failed_freqs)
+        d._start_ap.assert_called_once_with(freq_override=2462)
+        d._send_start_payload.assert_called_once_with(rfcomm_sock, "AA:BB:CC:DD:EE:FF")
+
+    def test_ctrl_tcp_upgrade_decouples_rfcomm_disconnect(self) -> None:
+        import json
+        import time
+
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "force"
+        d.state = "connected"
+        d.freq = 5200
+        d.requested_freq = 5180
+        d.peer_ip = "192.168.49.113"
+        d.session_token = "secret-token-1234"
+        d.ctrl_server_sock = None
+        d.ctrl_sock = None
+        d.ctrl_upgraded = False
+        d.last_ctrl_rx = 0.0
+        d.last_keepalive = 0.0
+        d.rfcomm_had_lease = False
+        d.ap_started_for_session = True
+        d.failed_freqs = {}
+        rfcomm_sock = mock.Mock()
+        d.rfcomm_sock = rfcomm_sock
+        d._teardown_session = mock.Mock()
+
+        port = d._start_ctrl_server(bind_host="127.0.0.1", bind_port=0)
+        try:
+            # Invalid token must be rejected
+            bad = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            try:
+                bad.sendall(b'{"event":"auth","token":"wrong"}\n')
+                self.assertEqual(bad.recv(1024), b"")
+            finally:
+                bad.close()
+
+            # Valid token upgrades control channel
+            with mock.patch.object(mod.GLib, "idle_add") as idle_add, mock.patch.object(
+                mod.GLib, "timeout_add"
+            ):
+                cli = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    cli.settimeout(2.0)
+                    cli.sendall(
+                        json.dumps(
+                            {
+                                "event": "auth",
+                                "token": "secret-token-1234",
+                                "ip": "192.168.49.113",
+                                "upstream": "rmnet_data2",
+                            }
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+                    ack = cli.recv(1024).decode("utf-8")
+                    self.assertIn('"auth_ok"', ack)
+                    self.assertTrue(d.ctrl_upgraded)
+                    self.assertIsNotNone(d.ctrl_sock)
+                    self.assertTrue(d.rfcomm_had_lease)
+                    deadline = time.monotonic() + 1.0
+                    while not idle_add.called and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(idle_add.called)
+
+                    before_rx = d.last_ctrl_rx
+                    time.sleep(0.02)
+                    cli.sendall(b'{"event":"pong"}\n')
+                    deadline = time.monotonic() + 1.0
+                    while d.last_ctrl_rx <= before_rx and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertGreater(d.last_ctrl_rx, before_rx)
+
+                    # RFCOMM dropping must NOT tear down the upgraded session
+                    d._on_peer_disconnect_work(rfcomm_sock, "rfcomm disconnected")
+                    d._teardown_session.assert_not_called()
+                    self.assertIsNone(d.rfcomm_sock)
+                    rfcomm_sock.close.assert_called_once()
+                    ctrl_sock_ref = d.ctrl_sock
+                finally:
+                    cli.close()
+                    deadline = time.monotonic() + 1.0
+                    while idle_add.call_count < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+
+                # Closing TCP control channel DOES tear down the session
+                d._on_ctrl_disconnect_work(ctrl_sock_ref, "p2p control disconnected")
+                d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
+        finally:
+            d._stop_ctrl_server()
+
+    def test_teardown_keeps_profile_when_keep_bt_on(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.state = "connected"
+        d.peer_mac = "AA:BB:CC:DD:EE:FF"
+        d.session_token = "tok"
+        d.ctrl_upgraded = False
+        d.ctrl_sock = None
+        d.ctrl_server_sock = None
+        d.rfcomm_sock = None
+        d._unregister_adv = mock.Mock()
+        d._unregister_profile = mock.Mock()
+        d._stop_ap_and_routes = mock.Mock()
+        d._ensure_bt_powered = mock.Mock()
+        d._emit_status = mock.Mock()
+
+        d._teardown_session(send_stop=False, keep_bt_on=True)
+        d._unregister_profile.assert_not_called()
+        d._ensure_bt_powered.assert_not_called()
+        self.assertEqual(d.state, "idle")
+
+        d.state = "connected"
+        d._teardown_session(send_stop=False, keep_bt_on=False)
+        d._unregister_profile.assert_called_once()
+        d._ensure_bt_powered.assert_called_once_with(False)
+
+    def test_sta_disconnected_fast_teardown(self) -> None:
+        import io
+
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.state = "connected"
+        d.mode = "auto"
+        d.ctrl_upgraded = True
+        bad_sock = mock.Mock()
+        bad_sock.sendall.side_effect = OSError("broken pipe")
+        d.ctrl_sock = bad_sock
+        d.rfcomm_sock = None
+        d._teardown_session = mock.Mock()
+
+        proc = mock.Mock()
+        proc.stdout = io.StringIO("p2p0: AP-STA-DISCONNECTED 02:00:00:00:00:01\n")
+        with mock.patch.object(mod.GLib, "idle_add") as idle_add:
+            d._drain_proc_log("wpa_supplicant", proc, None)
+            idle_add.assert_called_with(d._on_sta_disconnected_cb)
+
+        with mock.patch.object(mod.time, "sleep"), mock.patch.object(
+            mod, "query_station_stats", return_value=("", 0, 0)
+        ), mock.patch.object(
+            mod, "run_cmd", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+        ), mock.patch.object(mod.GLib, "timeout_add") as timeout_add:
+            d._on_sta_disconnected_work()
+            d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
+            timeout_add.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
