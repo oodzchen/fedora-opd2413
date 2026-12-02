@@ -427,6 +427,132 @@ class NetShareDaemonTests(unittest.TestCase):
         self.assertEqual(d.active_metric, 0)
         run_cmd_mock.assert_not_called()
 
+    def test_derive_ap_mac(self) -> None:
+        with mock.patch.object(mod.Path, "read_text", return_value="00:11:22:33:44:56\n"):
+            mac = mod.derive_ap_mac("phy0")
+        self.assertEqual(mac, "02:11:22:33:44:57")
+        self.assertEqual(int(mac.split(":")[0], 16) & 0x03, 0x02)
+
+        with mock.patch.object(mod.Path, "read_text", side_effect=OSError("missing")):
+            self.assertEqual(mod.derive_ap_mac("phy0"), "02:24:13:00:49:01")
+
+        with mock.patch.object(mod.Path, "read_text", return_value="not-a-mac"):
+            self.assertEqual(mod.derive_ap_mac("phy0"), "02:24:13:00:49:01")
+
+    def test_ctrl_server_rapid_restart_same_port(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.ctrl_server_sock = None
+        d.ctrl_accept_thread = None
+
+        port = d._start_ctrl_server(bind_host="127.0.0.1", bind_port=0)
+        try:
+            for _ in range(5):
+                prev_thr = d.ctrl_accept_thread
+                assert prev_thr is not None
+                restarted = d._start_ctrl_server(bind_host="127.0.0.1", bind_port=port)
+                self.assertEqual(restarted, port)
+                self.assertFalse(prev_thr.is_alive())
+        finally:
+            d._stop_ctrl_server()
+        self.assertIsNone(d.ctrl_accept_thread)
+
+    def test_p2p_failed_skips_channel_shifted_into_cooled(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "force"
+        d.state = "advertising"
+        d.freq = 5220
+        d.requested_freq = 5220
+        d.last_wlp_5g_freq = None
+        d.failed_freqs = {}
+        rfcomm_sock = mock.Mock()
+        d.rfcomm_sock = rfcomm_sock
+        d._stop_ap_and_routes = mock.Mock()
+        d._send_start_payload = mock.Mock()
+        d._emit_status = mock.Mock()
+
+        calls: list[int | None] = []
+
+        def fake_start_ap(freq_override=None, peer_sta_freq=None, disable_ht40=False):
+            calls.append(freq_override)
+            d.requested_freq = freq_override
+            if freq_override == 5240:
+                d.freq = 5220  # Simulated BSS overlap shift back to cooled 5220
+            else:
+                d.freq = freq_override
+
+        d._start_ap = fake_start_ap
+        with mock.patch.object(mod, "get_wlp1s0_freq", return_value=None), mock.patch.object(
+            mod, "get_ap_allowed_5g_freqs", return_value={5220, 5240, 5785}
+        ):
+            d._handle_peer_p2p_failed(rfcomm_sock, "AA:BB:CC:DD:EE:FF", failed_freq=5220, sta_freq=0)
+
+        self.assertEqual(calls, [5240, 5785])
+        self.assertIn(5220, d.failed_freqs)
+        self.assertIn(5240, d.failed_freqs)
+        self.assertEqual(d.freq, 5785)
+        d._send_start_payload.assert_called_once_with(rfcomm_sock, "AA:BB:CC:DD:EE:FF")
+
+    def test_start_ap_with_fallback_retries_20mhz_on_timeout(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.freq = 5240
+        d.requested_freq = 5240
+        d._stop_ap_and_routes = mock.Mock()
+
+        calls: list[tuple[int | None, int | None, bool]] = []
+
+        def fake_start_ap(freq_override=None, peer_sta_freq=None, disable_ht40=False):
+            calls.append((freq_override, peer_sta_freq, disable_ht40))
+            if not disable_ht40:
+                d.freq = 5240
+                raise RuntimeError("Timed out waiting for p2p0 AP enable")
+            d.freq = freq_override or 5240
+
+        d._start_ap = fake_start_ap
+        d._start_ap_with_fallback(peer_sta_freq=5240)
+
+        self.assertEqual(calls, [(None, 5240, False), (5240, None, True)])
+        d._stop_ap_and_routes.assert_called_once()
+        self.assertEqual(d.freq, 5240)
+
+    def test_evaluate_state_wlp_down_debounce(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.suspended = False
+        d.mode = "auto"
+        d.state = "idle"
+        d.allowed_peers = ["AA:BB:CC:DD:EE:FF"]
+        d.wlp_net_ok = False
+        d.wlp_has_def = True
+        d.wlp_ok_streak = 0
+        d.wlp_down_streak = 0
+        d.failed_freqs = {}
+        d.transfer_hold_until = 0.0
+        d.peer_ip = ""
+        d.active_metric = 0
+        d._begin_advertising = mock.Mock()
+        d._teardown_session = mock.Mock()
+        d._apply_peer_route = mock.Mock()
+
+        d._evaluate_state()
+        self.assertEqual(d.wlp_down_streak, 1)
+        d._begin_advertising.assert_not_called()
+
+        d._evaluate_state()
+        self.assertEqual(d.wlp_down_streak, 2)
+        d._begin_advertising.assert_called_once()
+
+        d.wlp_down_streak = 0
+        d.wlp_has_def = False
+        d._begin_advertising.reset_mock()
+        d._evaluate_state()
+        self.assertEqual(d.wlp_down_streak, 1)
+        d._begin_advertising.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import configparser
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -155,6 +156,22 @@ def normalize_mac(mac: str) -> str:
     if not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", clean):
         raise ValueError(f"Invalid Bluetooth MAC: {mac!r}")
     return clean
+
+
+def derive_ap_mac(phy: str = "phy0") -> str:
+    """Derive a deterministic locally-administered unicast MAC distinct from phy0's permanent MAC."""
+    fallback = "02:24:13:00:49:01"
+    try:
+        raw = Path(f"/sys/class/ieee80211/{phy}/macaddress").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return fallback
+    if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", raw):
+        return fallback
+    octets = [int(x, 16) for x in raw.split(":")]
+    octets[0] = (octets[0] | 0x02) & 0xFE
+    octets[5] ^= 0x01
+    derived = ":".join(f"{b:02x}" for b in octets)
+    return derived if derived != raw else fallback
 
 
 def random_credentials() -> tuple[str, str]:
@@ -421,6 +438,7 @@ class NetShareDaemon:
         self.session_token = ""
         self.transfer_hold_until = 0.0
         self.ctrl_server_sock: socket.socket | None = None
+        self.ctrl_accept_thread: threading.Thread | None = None
         self.ctrl_sock: socket.socket | None = None
         self.ctrl_upgraded = False
         self.last_ctrl_rx = 0.0
@@ -760,7 +778,7 @@ class NetShareDaemon:
             except OSError:
                 pass
 
-    def _start_ap(self, freq_override: int | None = None, peer_sta_freq: int | None = None) -> None:
+    def _start_ap(self, freq_override: int | None = None, peer_sta_freq: int | None = None, disable_ht40: bool = False) -> None:
         with self.ap_lock:
             if self.wpas_proc is not None:
                 return
@@ -792,24 +810,28 @@ class NetShareDaemon:
                 )[0]
             self.requested_freq = self.freq
 
+            ap_mac = derive_ap_mac("phy0")
             run_cmd(["iw", "dev", AP_IFACE, "del"])
-            res = run_cmd(["iw", "phy", "phy0", "interface", "add", AP_IFACE, "type", "__ap"])
+            res = run_cmd(["iw", "phy", "phy0", "interface", "add", AP_IFACE, "type", "__ap", "addr", ap_mac])
+            if res.returncode != 0:
+                log(f"iw interface add with addr={ap_mac} failed ({res.stderr.strip()}); retrying default MAC")
+                res = run_cmd(["iw", "phy", "phy0", "interface", "add", AP_IFACE, "type", "__ap"])
             if res.returncode != 0:
                 raise RuntimeError(f"iw interface add failed: {res.stderr.strip()}")
             self._configure_p2p0_v6_sysctl()
-            last_up_err: Exception | None = None
+            last_up_err = ""
             for attempt in range(4):
-                try:
-                    run_cmd(["ip", "link", "set", AP_IFACE, "up"], check=True)
-                    last_up_err = None
+                up_res = run_cmd(["ip", "link", "set", AP_IFACE, "up"])
+                if up_res.returncode == 0:
+                    last_up_err = ""
                     break
-                except subprocess.CalledProcessError as exc:
-                    last_up_err = exc
-                    if attempt < 3:
-                        log(f"ip link set {AP_IFACE} up failed (attempt {attempt + 1}/4); retrying shortly")
-                        time.sleep(0.5)
-            if last_up_err is not None:
-                raise last_up_err
+                detail = up_res.stderr.strip() or up_res.stdout.strip() or f"exit {up_res.returncode}"
+                last_up_err = f"ip link set {AP_IFACE} up failed ({detail})"
+                if attempt < 3:
+                    log(f"{last_up_err} (attempt {attempt + 1}/4); retrying shortly")
+                    time.sleep(0.5)
+            if last_up_err:
+                raise RuntimeError(last_up_err)
 
             header_lines = [
                 f"ctrl_interface={WPAS_CTRL_DIR}",
@@ -833,7 +855,7 @@ class NetShareDaemon:
             ]
             if self.freq >= 5000:
                 net_lines.extend(["    vht=1", "    he=1"])
-                if self.freq in FREQ_80_MAP:
+                if (not disable_ht40) and self.freq in FREQ_80_MAP:
                     ht40, cf1 = FREQ_80_MAP[self.freq]
                     net_lines.extend(
                         [
@@ -869,7 +891,7 @@ class NetShareDaemon:
                 ).start()
 
                 now = time.monotonic()
-                deadline = now + 8.0
+                deadline = now + 12.0
                 iw_fallback_at = now + 3.0
                 ap_enabled_at = 0.0
                 ap_up = False
@@ -931,7 +953,29 @@ class NetShareDaemon:
                 rem = 0.18 - (time.monotonic() - ap_enabled_at)
                 if rem > 0.0:
                     time.sleep(rem)
-            log(f"Started AP {self.ssid} on {AP_IFACE} freq={self.freq} MHz")
+            log(f"Started AP {self.ssid} on {AP_IFACE} freq={self.freq} MHz mac={ap_mac}{' (20MHz)' if disable_ht40 and self.freq >= 5000 else ''}")
+
+    def _start_ap_with_fallback(self, *, freq_override: int | None = None, peer_sta_freq: int | None = None) -> None:
+        try:
+            self._start_ap(freq_override=freq_override, peer_sta_freq=peer_sta_freq)
+            return
+        except Exception as ap_exc:
+            if self.freq >= 5000:
+                failed_5g = self.freq
+                if "Timed out waiting for p2p0 AP enable" in str(ap_exc):
+                    log(f"5 GHz 80 MHz AP startup timed out on {failed_5g} MHz; retrying 20 MHz without HT_SCAN")
+                    self._stop_ap_and_routes()
+                    try:
+                        self._start_ap(freq_override=failed_5g, disable_ht40=True)
+                        return
+                    except Exception as ap_exc2:
+                        log(f"5 GHz 20 MHz AP startup failed on {failed_5g} MHz ({ap_exc2}); falling back to 2462 MHz")
+                else:
+                    log(f"5 GHz AP startup failed on {failed_5g} MHz ({ap_exc}); falling back to 2462 MHz")
+                self._stop_ap_and_routes()
+                self._start_ap(freq_override=2462)
+            else:
+                raise
 
     def _drain_proc_log(
         self,
@@ -1186,31 +1230,53 @@ class NetShareDaemon:
 
     def _start_ctrl_server(self, bind_host: str = AP_GW_IP, bind_port: int = CTRL_PORT) -> int:
         self._stop_ctrl_server()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind((bind_host, bind_port))
-            srv.listen(2)
-            srv.settimeout(1.0)
-            actual_port = int(srv.getsockname()[1])
-        except Exception:
-            srv.close()
-            raise
+        srv: socket.socket | None = None
+        actual_port = 0
+        for attempt in range(6):
+            cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                cand.bind((bind_host, bind_port))
+                cand.listen(2)
+                cand.settimeout(1.0)
+                actual_port = int(cand.getsockname()[1])
+                srv = cand
+                break
+            except OSError as exc:
+                cand.close()
+                if exc.errno == errno.EADDRINUSE and attempt < 5:
+                    time.sleep(0.15)
+                    continue
+                raise
+            except Exception:
+                cand.close()
+                raise
+        assert srv is not None
+        thr = threading.Thread(target=self._ctrl_accept_loop, args=(srv,), daemon=True)
         with self.lock:
             self.ctrl_server_sock = srv
-        threading.Thread(target=self._ctrl_accept_loop, args=(srv,), daemon=True).start()
+            self.ctrl_accept_thread = thr
+        thr.start()
         log(f"Listening P2P TCP control on {bind_host}:{actual_port}")
         return actual_port
 
     def _stop_ctrl_server(self) -> None:
         with self.lock:
             srv = getattr(self, "ctrl_server_sock", None)
+            thr = getattr(self, "ctrl_accept_thread", None)
             self.ctrl_server_sock = None
+            self.ctrl_accept_thread = None
         if srv is not None:
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 srv.close()
             except OSError:
                 pass
+        if thr is not None and thr.is_alive() and thr is not threading.current_thread():
+            thr.join(timeout=1.5)
 
     def _close_ctrl_socket(self, send_stop: bool) -> None:
         with self.lock:
@@ -1559,15 +1625,7 @@ class NetShareDaemon:
                 with self.lock:
                     if self.rfcomm_sock is not sock or self.shutting_down or self.state == "idle":
                         return
-                try:
-                    self._start_ap(peer_sta_freq=peer_sta_freq)
-                except Exception as ap_exc:
-                    if self.freq >= 5000:
-                        log(f"5 GHz AP startup failed on {self.freq} MHz ({ap_exc}); falling back to 2462 MHz")
-                        self._stop_ap_and_routes()
-                        self._start_ap(freq_override=2462)
-                    else:
-                        raise
+                self._start_ap_with_fallback(peer_sta_freq=peer_sta_freq)
                 with self.lock:
                     self.ap_started_for_session = True
             self._emit_status()
@@ -1665,35 +1723,66 @@ class NetShareDaemon:
             peer_sta_freq=peer_sta,
         )
         blocked = {f for f in (eff_failed, req_failed) if f >= 2412}
-        next_freq = next((c for c in candidates if c not in blocked and failed_copy.get(c, 0.0) <= now), None)
-        if next_freq is None:
-            log(f"All AP candidate channels exhausted (last={eff_failed} MHz, sta_freq={sta_freq}); resetting session")
-            with self.lock:
-                self.failed_freqs.clear()
-            self._teardown_session(send_stop=True, keep_bt_on=keep_bt)
-            GLib.timeout_add_seconds(2, self._evaluate_state_cb)
-            return
 
-        log(f"Phone P2P failed on {eff_failed} MHz (sta_freq={sta_freq}); switching session AP to {next_freq} MHz")
         try:
-            self._stop_ap_and_routes()
-            try:
-                self._start_ap(freq_override=next_freq)
-            except Exception as ap_exc:
-                if next_freq >= 5000:
-                    log(f"Switch AP startup failed on {next_freq} MHz ({ap_exc}); falling back to 2462 MHz")
-                    self._stop_ap_and_routes()
-                    self._start_ap(freq_override=2462)
-                else:
-                    raise
-            with self.lock:
-                if self.rfcomm_sock is not sock or self.shutting_down:
+            while True:
+                cur_now = time.monotonic()
+                next_freq = next(
+                    (c for c in candidates if c not in blocked and failed_copy.get(c, 0.0) <= cur_now),
+                    None,
+                )
+                if next_freq is None:
+                    log(f"All AP candidate channels exhausted (last={eff_failed} MHz, sta_freq={sta_freq}); resetting session")
+                    with self.lock:
+                        self.failed_freqs.clear()
+                    self._teardown_session(send_stop=True, keep_bt_on=keep_bt)
+                    GLib.timeout_add_seconds(2, self._evaluate_state_cb)
                     return
-                self.ap_started_for_session = True
-                self.state = "advertising"
-                self.last_error = ""
-            self._send_start_payload(sock, mac)
-            self._emit_status()
+
+                log(f"Phone P2P failed on {eff_failed} MHz (sta_freq={sta_freq}); switching session AP to {next_freq} MHz")
+                self._stop_ap_and_routes()
+                try:
+                    self._start_ap(freq_override=next_freq)
+                except Exception as ap_exc:
+                    if next_freq >= 5000:
+                        if "Timed out waiting for p2p0 AP enable" in str(ap_exc):
+                            log(f"Switch 80 MHz AP startup timed out on {next_freq} MHz; retrying 20 MHz without HT_SCAN")
+                            self._stop_ap_and_routes()
+                            try:
+                                self._start_ap(freq_override=next_freq, disable_ht40=True)
+                            except Exception as ap_exc2:
+                                log(f"Switch 20 MHz AP startup failed on {next_freq} MHz ({ap_exc2}); falling back to 2462 MHz")
+                                self._stop_ap_and_routes()
+                                self._start_ap(freq_override=2462)
+                        else:
+                            log(f"Switch AP startup failed on {next_freq} MHz ({ap_exc}); falling back to 2462 MHz")
+                            self._stop_ap_and_routes()
+                            self._start_ap(freq_override=2462)
+                    else:
+                        raise
+
+                cur_now = time.monotonic()
+                actual = self.freq
+                req_after = getattr(self, "requested_freq", 0)
+                if req_after == next_freq and actual != next_freq and (actual in blocked or failed_copy.get(actual, 0.0) > cur_now):
+                    log(f"AP shifted {next_freq} -> {actual} MHz which is already cooled; cooling {next_freq} MHz and trying next channel")
+                    until = cur_now + 60.0
+                    with self.lock:
+                        self.failed_freqs[next_freq] = until
+                    failed_copy[next_freq] = until
+                    blocked.add(next_freq)
+                    self._stop_ap_and_routes()
+                    continue
+
+                with self.lock:
+                    if self.rfcomm_sock is not sock or self.shutting_down:
+                        return
+                    self.ap_started_for_session = True
+                    self.state = "advertising"
+                    self.last_error = ""
+                self._send_start_payload(sock, mac)
+                self._emit_status()
+                return
         except Exception as exc:
             log(f"In-session AP channel switch failed: {exc}")
             with self.lock:
@@ -1858,7 +1947,8 @@ class NetShareDaemon:
                 else:
                     self.wlp_down_streak += 1
                     self.wlp_ok_streak = 0
-                    if self.state == "idle" and self.wlp_down_streak >= 1:
+                    need_down = 2 if self.wlp_has_def else 1
+                    if self.state == "idle" and self.wlp_down_streak >= need_down:
                         log("wlp1s0 offline or no internet; starting mobile share request")
                         action = "advertise"
                     elif self.state == "connected" and self.peer_ip and getattr(self, "active_metric", 0) == 0:

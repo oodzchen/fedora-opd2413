@@ -447,6 +447,7 @@ apply_v6() {
 }
 
 cmd_cancel() {
+    cmd wifip2p stop-peer-discovery >/dev/null 2>&1 || true
     cmd wifip2p cancel-connect >/dev/null 2>&1 || true
     cmd wifip2p remove-group >/dev/null 2>&1 || true
 }
@@ -472,11 +473,42 @@ cmd_down() {
     echo "OK down"
 }
 
+reset_p2p_stack() {
+    cmd wifip2p stop-peer-discovery >/dev/null 2>&1 || true
+    cmd wifip2p cancel-connect >/dev/null 2>&1 || true
+    cmd wifip2p remove-group >/dev/null 2>&1 || true
+    cmd wifip2p deinit >/dev/null 2>&1 || true
+    w=0
+    while [ "$w" -lt 12 ]; do
+        st="$(get_p2p_cur_state || true)"
+        case "$st" in
+            ""|P2pDisabledState) break ;;
+        esac
+        sleep 0.15
+        w=$((w + 1))
+    done
+    cmd wifip2p init >/dev/null 2>&1 || true
+    w=0
+    while [ "$w" -lt 15 ]; do
+        sleep 0.15
+        st="$(get_p2p_cur_state || true)"
+        case "$st" in
+            ""|P2pDisabledState|P2pDisablingState|P2pEnablingState) ;;
+            *) break ;;
+        esac
+        w=$((w + 1))
+    done
+}
+
 ensure_p2p_ready() {
+    force_reset="${1:-0}"
     if [ -d /proc/sys/net/ipv6/conf/p2p0 ]; then
         echo 0 > /proc/sys/net/ipv6/conf/p2p0/disable_ipv6 2>/dev/null || true
         echo 0 > /proc/sys/net/ipv6/conf/p2p0/dad_transmits 2>/dev/null || true
         echo 0 > /proc/sys/net/ipv6/conf/p2p0/accept_dad 2>/dev/null || true
+    fi
+    if [ "$force_reset" = "1" ] || [ "$force_reset" = "reset" ]; then
+        reset_p2p_stack
     fi
     st="$(get_p2p_cur_state || true)"
     case "$st" in
@@ -511,6 +543,7 @@ ensure_p2p_ready() {
             w=$((w + 1))
         done
     fi
+    cmd wifip2p stop-peer-discovery >/dev/null 2>&1 || true
 }
 
 cmd_up() {
@@ -521,6 +554,7 @@ cmd_up() {
     v6_upstream_req="${5:-none}"
     tablet_v6="${6:-none}"
     tablet_ll="${7:-none}"
+    reset_p2p="${8:-0}"
 
     if [ -z "$ssid" ] || [ -z "$psk" ]; then
         log_err "missing ssid or psk"
@@ -533,7 +567,7 @@ cmd_up() {
     if v6_rules_maybe_dirty; then
         clear_v6_rules_and_chains
     fi
-    ensure_p2p_ready
+    ensure_p2p_ready "$reset_p2p"
 
     if ! conn_out="$(cmd wifip2p connect-with-config "$ssid" "$psk" "$freq" false 2>&1)"; then
         sta_freq="$(get_sta_freq || echo 0)"
@@ -732,7 +766,7 @@ case "${1:-}" in
         cmd_adb_status
         ;;
     *)
-        log_err "usage: helper.sh {up <ssid> <psk> <freq> <upstream> [v6_upstream] [tablet_v6] [tablet_ll]|switch <upstream> [v6_upstream] [tablet_v6] [tablet_ll]|down|status|sta-freq|adb-on|adb-off|adb-status}"
+        log_err "usage: helper.sh {up <ssid> <psk> <freq> <upstream> [v6_upstream] [tablet_v6] [tablet_ll] [reset_p2p]|switch <upstream> [v6_upstream] [tablet_v6] [tablet_ll]|down|status|sta-freq|adb-on|adb-off|adb-status}"
         exit 2
         ;;
 esac

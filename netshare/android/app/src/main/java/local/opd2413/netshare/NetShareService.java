@@ -143,6 +143,7 @@ public class NetShareService extends Service {
     private volatile boolean tcpUpgraded = false;
     private volatile boolean userRequestedDisconnect = false;
     private volatile int reconnectAttempt = 0;
+    private volatile int consecutiveP2pFails = 0;
     private Runnable pendingReconnectTask = null;
     private volatile OutputStreamWriter activeWriter = null;
     private String helperPath = "";
@@ -1607,9 +1608,14 @@ public class NetShareService extends Service {
                             + (tabletV6.isEmpty() ? "" : ", v6=" + tabletV6) + ")");
 
                     final String v6IpArg = tabletV6.isEmpty() ? "none" : tabletV6;
+                    final boolean needP2pReset = (consecutiveP2pFails > 0) && (consecutiveP2pFails % 2 == 0);
+                    final String resetArg = needP2pReset ? "1" : "0";
+                    if (needP2pReset) {
+                        log("连续 P2P 建组失败，执行手机 Wi-Fi P2P 状态机软复位");
+                    }
                     helperTouched = true;
                     Future<NetSharePrefs.HelperExecResult> fut = helperExecutor.submit(
-                            () -> runHelper("up", ssid, psk, String.valueOf(freq), upstream, v6If, v6IpArg, tabletLl));
+                            () -> runHelper("up", ssid, psk, String.valueOf(freq), upstream, v6If, v6IpArg, tabletLl, resetArg));
                     NetSharePrefs.HelperExecResult res = fut.get(32, TimeUnit.SECONDS);
 
                     if (wl != null && wl.isHeld()) {
@@ -1624,6 +1630,7 @@ public class NetShareService extends Service {
                             }
                         }
                         failCount++;
+                        consecutiveP2pFails++;
                         int staFreq = parseStaFreq(res.output);
                         log("P2P 拉起失败 (#" + failCount + ", freq=" + freq + ", staFreq=" + staFreq + "): " + res.output);
                         if (failCount < 5) {
@@ -1638,7 +1645,7 @@ public class NetShareService extends Service {
                             failEvt.put("freq", freq);
                             failEvt.put("sta_freq", staFreq);
                             writeJsonLine(writer, failEvt);
-                            mainHandler.postDelayed(waitFallbackTimeout, 14_000L);
+                            mainHandler.postDelayed(waitFallbackTimeout, 18_000L);
                             continue;
                         }
                         updateStatus(NetSharePrefs.STATE_ERROR, "P2P 拉起失败: " + res.output, "", "");
@@ -1666,6 +1673,7 @@ public class NetShareService extends Service {
                     p2pActive = true;
                     everConnected = true;
                     reconnectAttempt = 0;
+                    consecutiveP2pFails = 0;
                     cancelPendingReconnect();
 
                     if (wifiManager != null && wifiLock == null) {
@@ -1746,6 +1754,7 @@ public class NetShareService extends Service {
             if (cleanStop || userRequestedDisconnect) {
                 lastAttemptMs = 0L;
                 reconnectAttempt = 0;
+                consecutiveP2pFails = 0;
             } else {
                 // Allow prompt retry on handshake failure or unexpected drop (2s anti-spin floor)
                 lastAttemptMs = SystemClock.elapsedRealtime() - 2_000L;
