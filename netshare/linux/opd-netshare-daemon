@@ -743,7 +743,19 @@ class NetShareDaemon:
             if res.returncode != 0:
                 raise RuntimeError(f"iw interface add failed: {res.stderr.strip()}")
             self._configure_p2p0_v6_sysctl()
-            run_cmd(["ip", "link", "set", AP_IFACE, "up"], check=True)
+            last_up_err: Exception | None = None
+            for attempt in range(4):
+                try:
+                    run_cmd(["ip", "link", "set", AP_IFACE, "up"], check=True)
+                    last_up_err = None
+                    break
+                except subprocess.CalledProcessError as exc:
+                    last_up_err = exc
+                    if attempt < 3:
+                        log(f"ip link set {AP_IFACE} up failed (attempt {attempt + 1}/4); retrying shortly")
+                        time.sleep(0.5)
+            if last_up_err is not None:
+                raise last_up_err
 
             header_lines = [
                 f"ctrl_interface={WPAS_CTRL_DIR}",

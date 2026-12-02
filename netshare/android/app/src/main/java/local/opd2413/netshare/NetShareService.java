@@ -69,6 +69,8 @@ public class NetShareService extends Service {
     private static final String CHANNEL_ID = "opd_netshare";
     private static final int NOTIF_ID = 2413;
     private static final int BLE_SCAN_REQ_CODE = 2414;
+    private static final long RFCOMM_CONNECT_TIMEOUT_MS = 12_000L;
+    private static final long BUSY_LOG_INTERVAL_MS = 10_000L;
 
     private static final Pattern SAFE_TOKEN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
     private static final Pattern SAFE_PSK = Pattern.compile("^[A-Za-z0-9._-]{8,63}$");
@@ -108,6 +110,7 @@ public class NetShareService extends Service {
     private volatile String activeTabletLl = "none";
     private volatile long lastAttemptMs = 0L;
     private volatile long lastScanRestartMs = 0L;
+    private volatile long lastBusyLogMs = 0L;
     private volatile String lastCompanionObservedMac = "";
     private volatile BluetoothSocket activeSocket = null;
     private volatile OutputStreamWriter activeWriter = null;
@@ -248,7 +251,11 @@ public class NetShareService extends Service {
             return;
         }
         if (isSessionBusy()) {
-            log("收到 BLE 匹配但会话忙碌 (connecting=" + connecting + ", p2p=" + p2pActive + ")，忽略");
+            long nowBusy = SystemClock.elapsedRealtime();
+            if (lastBusyLogMs == 0L || (nowBusy - lastBusyLogMs) >= BUSY_LOG_INTERVAL_MS) {
+                lastBusyLogMs = nowBusy;
+                log("收到 BLE 匹配但会话忙碌 (connecting=" + connecting + ", p2p=" + p2pActive + ")，忽略");
+            }
             return;
         }
         if (!hasBtPermissions()) {
@@ -992,7 +999,9 @@ public class NetShareService extends Service {
         BluetoothSocket sock = null;
         PowerManager.WakeLock wl = null;
         boolean everConnected = false;
+        boolean helperTouched = false;
         boolean cleanStop = false;
+        Runnable connectTimeout = null;
         Runnable waitFallbackTimeout = null;
         try {
             if (powerManager != null) {
@@ -1004,9 +1013,22 @@ public class NetShareService extends Service {
                 btAdapter.cancelDiscovery();
             }
             sock = dev.createRfcommSocketToServiceRecord(NetSharePrefs.RFCOMM_UUID);
-            sock.connect();
             activeSocket = sock;
+            final BluetoothSocket connectingSockRef = sock;
+            connectTimeout = () -> {
+                if (connecting && activeSocket == connectingSockRef) {
+                    log("RFCOMM 连接超时 (" + (RFCOMM_CONNECT_TIMEOUT_MS / 1000L) + "s)，中止并准备重试");
+                    try {
+                        connectingSockRef.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            };
+            mainHandler.postDelayed(connectTimeout, RFCOMM_CONNECT_TIMEOUT_MS);
+            sock.connect();
+            mainHandler.removeCallbacks(connectTimeout);
             connecting = false;
+            lastBusyLogMs = 0L;
             stopBleScan();
             log("RFCOMM 控制通道已连接");
 
@@ -1091,6 +1113,7 @@ public class NetShareService extends Service {
                             + (tabletV6.isEmpty() ? "" : ", v6=" + tabletV6) + ")");
 
                     final String v6IpArg = tabletV6.isEmpty() ? "none" : tabletV6;
+                    helperTouched = true;
                     Future<NetSharePrefs.HelperExecResult> fut = helperExecutor.submit(
                             () -> runHelper("up", ssid, psk, String.valueOf(freq), upstream, v6If, v6IpArg, tabletLl));
                     NetSharePrefs.HelperExecResult res = fut.get(32, TimeUnit.SECONDS);
@@ -1174,6 +1197,9 @@ public class NetShareService extends Service {
         } catch (Exception e) {
             log("RFCOMM 会话结束: " + (e.getMessage() == null ? "已断开" : e.getMessage()));
         } finally {
+            if (connectTimeout != null) {
+                mainHandler.removeCallbacks(connectTimeout);
+            }
             if (waitFallbackTimeout != null) {
                 mainHandler.removeCallbacks(waitFallbackTimeout);
             }
@@ -1190,6 +1216,7 @@ public class NetShareService extends Service {
                 lastAttemptMs = SystemClock.elapsedRealtime() - 2_000L;
             }
             connecting = false;
+            lastBusyLogMs = 0L;
             p2pActive = false;
             activeP2pIp = "";
             activeOutIf = "";
@@ -1205,22 +1232,28 @@ public class NetShareService extends Service {
                 } catch (IOException ignored) {
                 }
             }
-            try {
-                Future<NetSharePrefs.HelperExecResult> downFut = helperExecutor.submit(() -> runHelper("down"));
-                NetSharePrefs.HelperExecResult d = downFut.get(15, TimeUnit.SECONDS);
-                if (d.code == 0) {
-                    log("已清理 P2P 与防火墙规则");
-                } else {
-                    log("清理返回异常: " + d.output);
+            if (helperTouched) {
+                try {
+                    Future<NetSharePrefs.HelperExecResult> downFut = helperExecutor.submit(() -> runHelper("down"));
+                    NetSharePrefs.HelperExecResult d = downFut.get(15, TimeUnit.SECONDS);
+                    if (d.code == 0) {
+                        log("已清理 P2P 与防火墙规则");
+                    } else {
+                        log("清理返回异常: " + d.output);
+                    }
+                } catch (Exception e) {
+                    log("清理异常: " + e.getMessage());
                 }
-            } catch (Exception e) {
-                log("清理异常: " + e.getMessage());
             }
 
             if (NetSharePrefs.isEnabled(this)) {
+                final boolean fastRetry = !everConnected && !cleanStop;
                 mainHandler.post(() -> {
                     if (NetSharePrefs.isEnabled(NetShareService.this) && !isSessionBusy()) {
                         startBleScan();
+                        if (fastRetry) {
+                            startBurstBleScan(10_000L);
+                        }
                     }
                 });
             }
