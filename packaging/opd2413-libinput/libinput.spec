@@ -20,6 +20,7 @@ Source0:        https://gitlab.freedesktop.org/libinput/libinput/-/archive/%{ver
 %endif
 
 Patch01:        0001-touchpad-add-OnePlus-Pad-2-Pro-ColorOS-accel-and-tap-quirk.patch
+Patch02:        0002-touchpad-avoid-false-thumb-suppression-on-OPD2413-sl.patch
 
 BuildRequires:  git-core
 BuildRequires:  gcc
@@ -284,6 +285,9 @@ gcc -O2 -Wall -Werror \
 
 
 %changelog
+* Fri Dec 04 2026 OPD2413 Maintainer <opd2413@local> - 1.32.0-1.opd2413.2
+- Avoid false thumb suppression during two-finger scrolling when OPD2413 touchpad slot 0 lags in firmware breakout deadzone
+
 * Tue Nov 17 2026 OPD2413 Maintainer <opd2413@local> - 1.32.0-1.opd2413.1
 - Add OnePlus Pad 2 Pro (0x22D9:0x3869) ColorOS 16 cursor acceleration curve, DWT default-off, tap thresholds, and UART timestamp smoothing quirks
 

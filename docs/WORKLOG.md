@@ -2995,3 +2995,40 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
 - **固化默认内核与清理收尾（`2026-11-25 23:15`）**：
   - 经用户确认执行 `/usr/libexec/opd2413/boot-select default fedora-7.2.15-49.opd2413.conf` 并卸载 `kernel-opd2413-7.2.15-48.opd2413`（保留 `7.2.15-45.opd2413` 作回退）；
   - 回读核验 `loader_default = booted_entry = fedora-7.2.15-49.opd2413.conf`、`pending_next = null`、`kshim_remembered = "Fedora"`、`loader_entries` 仅剩 `-45` 与 `-49`；`/boot/efi/KSHIM.CHO` 前后 SHA-256 同为 `c8e09f6dace5531b2341c88d4db53046408dd4032d92512977501ca93c914ac6` 且保持 `1 extent found`；ESP `/dev/sda16` 释放回 `247M / 512M`（`266M` 可用，`49%`）；电量 `32% (Charging)`；已清理中间构建目录 `out/m3k/build47` 与 `out/m3k/build48`。
+
+
+## 2026-12-04
+
+### Pogo 键盘触摸板双指滚动偶发退化为单指光标移动排查与修复（`libinput-1.32.0-1.fc45.opd2413.2`，`真机通过`）
+
+- **问题现象与现场取证（证据位置：`private/touchpad-20261204/{evdev.jsonl,libinput.log,init.json}`）：**
+  1. 在平板实机（`event6`，`OnePlus Pad 2 Pro Keyboard Touchpad`，`0x22d9:0x3869`，`120×71 mm`，`23 units/mm`）同步开启 25 秒只读采集，录得 **7,116 条原始 `evdev` 事件**（33 个触摸片段，含 14 个双指片段）与 **1,628 行同等 KWin 参数的 `libinput debug-events --verbose` 状态机日志**。
+  2. 首先排除内核 `2436` `MT_TOOL_PALM` 干扰：全量采集期间 `ABS_MT_TOOL_TYPE` 为 `MT_TOOL_PALM` 的事件数为 **0**（所有触点均为手指）。
+  3. 抓获精确复现片段 **`Ep#32`（`t=21.879 s`，对应 `libinput.log` 第 1531–1567 行）**：
+     - 双指同时落在触摸板正中区域：`slot 0` 位于 `(63.3, 40.35 mm)`，`slot 1` 位于 `(84.9, 43.57 mm)`，两指均向上滑动（自然滚动浏览网页向下翻页）。
+     - 触控板固件 `KA030_B_1.2.0_TP_A_13` 对 **`slot 0` 存在约 `50–113 ms` / `1.0–4.2 mm` 的固有起步防抖死区**，而 **`slot 1` 无起步死区且立即上报微动**（实测全部 13 次同时落地的双指滑动中，`slot 0` 均晚于 `slot 1` 约 `9–51 ms` 才解除冻结并伴随 `0.9–4.2 mm` 首帧跳变）。
+     - 在 `Ep#32` 的 `+67.0 ms`（`f05`），`slot 1` 已向上移动 **`4.11 mm`** 至 `y=39.57 mm`（越过 `slot 0`），此时 `slot 0` 仍被固件冻结在 `y=40.35 mm`（位移 `0.00 mm`，17 ms 后的 `+84.0 ms` 才开始随之上移至 `-4.5 mm`）。
+     - `libinput` 的 `tp_gesture_detect_motion_gestures()`（`src/evdev-mt-touchpad-gestures.c`）在检测到 `second_mm (4.11) >= max_move (4.0)` 时，仅因当前 `slot 0` 的 `y (40.35) > slot 1` 的 `y (39.57)` 即无条件把 `slot 0` 选为“停靠拇指（`thumb`）”，且因 `thumb_mm (0.00) < min_move (1.5)` 执行 `tp_thumb_suppress(tp, s0)` + `tp_gesture_cancel(tp, time)`，随后日志输出 `thumb: touch 0, THUMB_STATE_FINGER → THUMB_STATE_SUPPRESSED`，`slot 0` 在本次抬指前被永久丢弃，`[2fg]` 塌陷为 `[1fg]` 并发送 20 帧 `POINTER_MOTION` 光标移动事件；紧接着重滑的 `Ep#33` 正常进入 `POINTER_SCROLL_FINGER`。同次采集中 `Ep#08`/`Ep#09`/`Ep#10`/`Ep#12` 亦贴近该 `4.0 mm` 触发边界。
+- **修复设计与实现（`packaging/opd2413-libinput/`）：**
+  1. 新增补丁 [0002-touchpad-avoid-false-thumb-suppression-on-OPD2413-sl.patch](../packaging/opd2413-libinput/patches/0002-touchpad-avoid-false-thumb-suppression-on-OPD2413-sl.patch) 与更新 [libinput.spec](../packaging/opd2413-libinput/libinput.spec)（`1.32.0-1.fc45.opd2413.2`）：
+     - 在 `src/evdev-mt-touchpad-gestures.c` 新增 `static bool opd2413_touch_is_plausible_thumb()`（受 `QUIRK_MODEL_ONEPLUS_OPD2413_TOUCHPAD` 门控，其他设备零行为变化）：仅当静止且当前更低的触点**初始落点也明显低于移动指**且处于合理拇指几何位置（初始垂直落差 `>= 20.0 mm`，或处于底部 15% `thumb->point.y >= tp->thumb.upper_thumb_line` 且初始垂直落差 `>= 10.0 mm`）时，才允许触发手势期拇指抑制。
+     - 当不满足上述合理拇指条件（如 `slot 0` 与 `slot 1` 几乎水平并排或 `slot 0` 初始位置更高但处于 `TP_A_13` 起步死区）时，跳过 `tp_thumb_suppress()`，且在 `finger_count == 2` 时直接放行 `GESTURE_EVENT_SCROLL_START`（同时保留 300 ms 窗口内 `tp_gesture_is_pinch()` 的双指捏合升级）。
+- **离线构建与验证结果（`2026-12-04`，`离线通过`）：**
+  1. **补丁校验**：`0001` + `0002` 在纯净 `libinput-1.32.0` 源码树通过 `patch -p1 -F0` 零偏移应用及 `-R --dry-run` 反向回环校验。
+  2. **构建与 `%check`**：执行 `./tools/build-libinput-rpm.sh --local 2`（日志 `out/libinput/work/build-2.log`），`evdev-mt-touchpad-gestures.c` 零警告编译通过；`meson test`（`validate-quirks`、`test-library-version`、`symbols-leak-test` 3/3 `OK`）与 `OPD2413_FILTER_SELF_TEST_PASS` 全数通过；产出 `out/rpmbuild/RPMS/aarch64/libinput-1.32.0-1.fc45.opd2413.2.aarch64.rpm`（`256K` / `261966 B`，SHA-256 `2370dd220f7ba67c4ab43129d1279bfe2831336c2fa17dac729dfcf8201a5dd3`）。
+  3. **产物符号与包内检查**：`rpm -qlp` 确认包含 `/usr/lib64/libinput.so.10.13.0` 与 `/usr/share/libinput/50-system-oneplus.quirks`；`nm -D` 确认无 `opd2413` 动态符号泄漏；`debuginfo` `nm` 确认 `tp_gesture_detect_motion_gestures` 为局部符号且内联实现修复逻辑。
+  4. **离线回放与边界验证**：对 `private/touchpad-20261204/evdev.jsonl` 全部 14 个双指片段回放判定模型，原必败片段 `Ep#32` 转为正常触发 `SCROLL_START(skip_thumb)`（13/13 同时双指滚动零误抑制），并验证底部真正停靠拇指（`y=65 mm` vs 食指 `y=35 mm`）仍正常触发 `THUMB_SUPPRESSED`、底部双指并排滚动（`y=61/63 mm`）与短促快速双指上滑均正常触发滚动。
+- **预装机计划与实机验收判据（待用户确认后执行）：**
+  1. **写入范围**：`sudo dnf --disablerepo='*' upgrade -y out/rpmbuild/RPMS/aarch64/libinput-1.32.0-1.fc45.opd2413.2.aarch64.rpm`，随后注销重登或重启使 `kwin_wayland` 重新加载 `libinput.so.10`（不触碰内核、ESP 或分区表）。
+  2. **验收判据**：
+     - `rpm -q libinput` 为 `libinput-1.32.0-1.fc45.opd2413.2.aarch64`，`rpm -V libinput` 零异常，`/usr/lib64/libinput.so.10.13.0` SELinux 上下文为 `lib_t`；
+     - 浏览器内连续高频双指上下/左右滚动不再偶发退化为单指移动光标；
+     - 底部放置静止拇指配合另一指滑动时，仍可保持正常拇指防误触；两指缩放手势正常。
+- **实机装机与核验（`2026-12-04 14:25`，已安装，待重登/重启生效验收）：**
+  - 经用户确认后执行 `sudo dnf --disablerepo='*' --setopt=disable_excludes='*' upgrade -y out/rpmbuild/RPMS/aarch64/libinput-1.32.0-1.fc45.opd2413.2.aarch64.rpm`（绕过 `/etc/dnf/dnf.conf` 对 `libinput` 的 `excludepkgs` 保护并保留原保护配置）；
+  - 核验 `rpm -q libinput = libinput-1.32.0-1.fc45.opd2413.2.aarch64`、`rpm -V libinput` 零输出通过、SELinux `Enforcing`（`/usr/lib64/libinput.so.10.13.0` 为 `lib_t`，`/usr/share/libinput/50-system-oneplus.quirks` 为 `usr_t`，无新增 `libinput` AVC）；
+  - `grep libinput /proc/$(pidof kwin_wayland)/maps` 显示当前 `kwin_wayland` 仍映射旧版 `(deleted)` 动态库，待用户注销重登或重启使新版 `libinput.so.10.13.0` 生效并在浏览器实测双指滚动。
+- **重启后真机验收（`2026-12-04 16:22`，`真机通过`）：**
+  - 用户重启平板后实测浏览器双指滚动正常、偶发退化为单指移动的问题未再复现；
+  - 只读复核：`uname -r = 7.2.15-50.opd2413`、`rpm -q libinput = libinput-1.32.0-1.fc45.opd2413.2.aarch64`、`rpm -V libinput` 零输出、`systemctl is-system-running = running`、`0 failed`、SELinux `Enforcing`、本次启动 `0 avc: denied`；
+  - `grep libinput /proc/$(pidof kwin_wayland)/maps` 确认 `kwin_wayland` 已干净映射新版 `/usr/lib64/libinput.so.10.13.0`；KWin D-Bus `/org/kde/KWin/InputDevice/event6` 核验 `scrollTwoFinger=true`、`tapToClick=true`、`disableWhileTyping=false`、`naturalScroll=true`。

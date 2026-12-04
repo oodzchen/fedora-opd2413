@@ -1,0 +1,131 @@
+From f377c299ca83310b16cfc4e108e6f138f2d4c719 Mon Sep 17 00:00:00 2001
+From: Kholin <oodzchen@gmail.com>
+Date: Fri, 4 Dec 2026 14:01:49 +0800
+Subject: [PATCH] touchpad: avoid false thumb suppression on OPD2413 slot-0
+ breakout lag
+
+The OnePlus Pad 2 Pro pogo keyboard touchpad IC (TP_A_13) applies a
+~50-110 ms / ~1-4 mm breakout deadzone to slot 0 while slot 1 reports
+immediately. During a normal two-finger upward scroll, slot 1 can travel
+>= 4 mm above frozen slot 0 before slot 0 unfreezes. Without checking
+initial finger geometry, tp_gesture_detect_motion_gestures() picks the
+still-frozen slot 0 as a resting thumb simply because slot 0 now has a
+larger y coordinate, suppresses slot 0 for the rest of the touch, and
+collapses the two-finger scroll into single-finger pointer motion.
+
+For ModelOnePlusOPD2413Touchpad=1, only allow gesture thumb suppression
+when the stationary lower touch actually started below the moving touch
+and sits in a plausible thumb position (>= 20 mm below anywhere on the
+pad, or in the bottom thumb zone >= 10 mm below). Otherwise skip thumb
+suppression and start two-finger scrolling cleanly.
+
+Co-Authored-By: Antigravity <noreply@deepmind.google>
+---
+ src/evdev-mt-touchpad-gestures.c | 61 ++++++++++++++++++++++++++++----
+ 1 file changed, 54 insertions(+), 7 deletions(-)
+
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+index ae42b51..ece79b4 100644
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -1362,11 +1362,46 @@ tp_gesture_3fg_drag_or_swipe_timeout(usec_t now, void *data)
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT, now);
+ }
+ 
++/*
++ * The OnePlus Pad 2 Pro pogo keyboard touchpad IC (TP_A_13) applies a
++ * ~50-110 ms / ~1-4 mm breakout deadzone to slot 0 while slot 1 reports
++ * immediately. During a normal two-finger upward scroll, slot 1 can travel
++ * >= 4 mm above frozen slot 0 before slot 0 unfreezes, making slot 0 appear
++ * as the lower stationary touch in the middle of the pad. Only treat the
++ * lower stationary touch as a resting thumb when it actually started lower
++ * than the moving touch and sits in a plausible thumb position (either in
++ * the bottom thumb zone >= 10 mm below the other finger, or >= 20 mm below
++ * the other finger anywhere on the pad).
++ */
++static bool
++opd2413_touch_is_plausible_thumb(const struct tp_dispatch *tp,
++				 const struct tp_touch *thumb,
++				 const struct tp_touch *other)
++{
++	struct device_coords init_delta;
++	struct phys_coords init_mm;
++
++	if (thumb->gesture.initial.y <= other->gesture.initial.y)
++		return false;
++
++	init_delta.x = abs(thumb->gesture.initial.x - other->gesture.initial.x);
++	init_delta.y = thumb->gesture.initial.y - other->gesture.initial.y;
++	init_mm = evdev_device_unit_delta_to_mm(tp->device, &init_delta);
++
++	if (init_mm.y >= 20.0)
++		return true;
++
++	if (thumb->point.y >= tp->thumb.upper_thumb_line && init_mm.y >= 10.0)
++		return true;
++
++	return false;
++}
++
+ static void
+ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ {
+ 	struct tp_touch *first = tp->gesture.touches[0],
+-			*second = tp->gesture.touches[1], *thumb;
++			*second = tp->gesture.touches[1], *thumb, *other;
+ 	uint32_t dir1, dir2;
+ 	struct device_coords delta;
+ 	struct phys_coords first_moved, second_moved, distance_mm;
+@@ -1462,14 +1497,17 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	 */
+ 	if (first_mm >= max_move || second_mm >= max_move) {
+ 		double thumb_mm, finger_mm;
++		bool opd2413_skip_thumb = false;
+ 
+ 		/* Pick the thumb as the lowest point on the touchpad */
+ 		if (first->point.y > second->point.y) {
+ 			thumb = first;
++			other = second;
+ 			thumb_mm = first_mm;
+ 			finger_mm = second_mm;
+ 		} else {
+ 			thumb = second;
++			other = first;
+ 			thumb_mm = second_mm;
+ 			finger_mm = first_mm;
+ 		}
+@@ -1480,16 +1518,25 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 		 * more thumb motion on >2 finger gestures during detection.
+ 		 */
+ 		if (tp->thumb.detect_thumbs && thumb_mm < min_move) {
+-			tp_thumb_suppress(tp, thumb);
+-			tp_gesture_cancel(tp, time);
+-			return;
++			if (evdev_device_has_model_quirk(
++				    tp->device,
++				    QUIRK_MODEL_ONEPLUS_OPD2413_TOUCHPAD) &&
++			    !opd2413_touch_is_plausible_thumb(tp, thumb, other)) {
++				opd2413_skip_thumb = true;
++			} else {
++				tp_thumb_suppress(tp, thumb);
++				tp_gesture_cancel(tp, time);
++				return;
++			}
+ 		}
+ 
+ 		/* If gestures detection is disabled, or if finger is still
+-		 * while thumb moves, assume this is "one-finger scrolling."
+-		 * This applies only to 2-finger gestures.
++		 * while thumb moves (or OPD2413 slot 0 is lagging in its
++		 * firmware breakout deadzone while slot 1 moves), assume
++		 * this is scrolling. This applies only to 2-finger gestures.
+ 		 */
+-		if ((!tp->gesture.enabled || finger_mm < min_move) &&
++		if ((!tp->gesture.enabled || finger_mm < min_move ||
++		     opd2413_skip_thumb) &&
+ 		    tp->gesture.finger_count == 2) {
+ 			tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
+ 			return;
+-- 
+2.56.1
+
