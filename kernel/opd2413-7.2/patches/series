@@ -150,3 +150,6 @@
 # SoundWire s2idle resume Oops fix: WCD939x RX slave has no local regmap
 2455-ASoC-wcd-common-handle-interrupts-without-a-local-re.patch
 
+# DRM atomic EBUSY race fix: signal hw_done before sending the page-flip event
+2456-drm-msm-signal-hw_done-before-sending-the-page-flip-.patch
+

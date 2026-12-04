@@ -1,0 +1,105 @@
+From: sunshineinabox <aqemail@gmail.com>
+Date: Thu, 17 Sep 2026 11:08:57 -0700
+Subject: [PATCH] drm/msm: signal hw_done before sending the page-flip event
+
+Signal drm_atomic_helper_commit_hw_done() before invoking complete_flip()
+and disable_commit() in msm_atomic_commit_tail(), and split DPU flip
+completion out of complete_commit() into complete_flip(). This closes the
+race where compositors (such as kwin_wayland) receive a page-flip event
+and immediately submit the next atomic commit while the previous commit's
+hw_done completion is not yet signaled, causing -EBUSY atomic commit
+failures.
+
+Source: Zaviya external-and-mods/kernel-elden/patches/0007-drm-msm-signal-hw_done-before-the-flip-event.patch (context refreshed for Linux 7.2.15)
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -772,6 +772,10 @@
+ {
+ 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+ 	dpu_core_perf_crtc_update(crtc, 0);
++}
++
++void dpu_crtc_complete_flip(struct drm_crtc *crtc)
++{
+ 	_dpu_crtc_complete_flip(crtc);
+ }
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -265,6 +265,8 @@
+ 
+ void dpu_crtc_complete_commit(struct drm_crtc *crtc);
+ 
++void dpu_crtc_complete_flip(struct drm_crtc *crtc);
++
+ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
+ 			       struct drm_plane *cursor);
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -539,6 +539,15 @@
+ 	DPU_ATRACE_END("kms_complete_commit");
+ }
+ 
++static void dpu_kms_complete_flip(struct msm_kms *kms, unsigned crtc_mask)
++{
++	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
++	struct drm_crtc *crtc;
++
++	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask)
++		dpu_crtc_complete_flip(crtc);
++}
++
+ static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
+ 		struct drm_crtc *crtc)
+ {
+@@ -1147,6 +1156,7 @@
+ 	.flush_commit    = dpu_kms_flush_commit,
+ 	.wait_flush      = dpu_kms_wait_flush,
+ 	.complete_commit = dpu_kms_complete_commit,
++	.complete_flip   = dpu_kms_complete_flip,
+ 	.enable_vblank   = dpu_kms_enable_vblank,
+ 	.disable_vblank  = dpu_kms_disable_vblank,
+ 	.destroy         = dpu_kms_destroy,
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -94,6 +94,8 @@
+ 	vblank_put(kms, crtc_mask);
+ 
+ 	kms->funcs->complete_commit(kms, crtc_mask);
++	if (kms->funcs->complete_flip)
++		kms->funcs->complete_flip(kms, crtc_mask);
+ 	unlock_crtcs(kms, crtc_mask);
+ 	kms->funcs->disable_commit(kms);
+ 
+@@ -305,9 +307,17 @@
+ 	lock_crtcs(kms, crtc_mask);
+ 	kms->funcs->complete_commit(kms, crtc_mask);
+ 	unlock_crtcs(kms, crtc_mask);
+-	kms->funcs->disable_commit(kms);
++
+ 
+ 	drm_atomic_helper_commit_hw_done(state);
++
++	if (kms->funcs->complete_flip) {
++		lock_crtcs(kms, crtc_mask);
++		kms->funcs->complete_flip(kms, crtc_mask);
++		unlock_crtcs(kms, crtc_mask);
++	}
++	kms->funcs->disable_commit(kms);
++
+ 	drm_atomic_helper_cleanup_planes(dev, state);
+ 
+ 	trace_msm_atomic_commit_tail_finish(async, crtc_mask);
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -97,6 +97,8 @@
+ 	 */
+ 	void (*complete_commit)(struct msm_kms *kms, unsigned crtc_mask);
+ 
++	void (*complete_flip)(struct msm_kms *kms, unsigned crtc_mask);
++
+ 	/*
+ 	 * Format handling:
+ 	 */

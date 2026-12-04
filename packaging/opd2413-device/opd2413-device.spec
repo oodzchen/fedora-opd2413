@@ -66,6 +66,10 @@ ln -s ../opd2413-lid-input.service %{buildroot}/usr/lib/systemd/system/multi-use
 install -D -m 0644 %{srcdir}/systemd/opd2413-lid-suspend.service %{buildroot}/usr/lib/systemd/user/opd2413-lid-suspend.service
 mkdir -p %{buildroot}/usr/lib/systemd/user/graphical-session.target.wants
 ln -s ../opd2413-lid-suspend.service %{buildroot}/usr/lib/systemd/user/graphical-session.target.wants/opd2413-lid-suspend.service
+install -D -m 0644 %{srcdir}/tmpfiles.d/50-opd2413-mm.conf %{buildroot}/usr/lib/tmpfiles.d/50-opd2413-mm.conf
+install -D -m 0644 %{srcdir}/sysctl.d/50-opd2413-mm.conf %{buildroot}/usr/lib/sysctl.d/50-opd2413-mm.conf
+install -D -m 0644 %{srcdir}/systemd/plasma-kwin_wayland.service.d/90-opd2413-memory.conf %{buildroot}/usr/lib/systemd/user/plasma-kwin_wayland.service.d/90-opd2413-memory.conf
+install -D -m 0644 %{srcdir}/systemd/zram-generator.conf.d/90-opd2413.conf %{buildroot}/usr/lib/systemd/zram-generator.conf.d/90-opd2413.conf
 
 %files
 /usr/libexec/opd2413
@@ -88,4 +92,8 @@ ln -s ../opd2413-lid-suspend.service %{buildroot}/usr/lib/systemd/user/graphical
 /usr/lib/systemd/system/multi-user.target.wants/opd2413-lid-input.service
 /usr/lib/systemd/user/opd2413-lid-suspend.service
 /usr/lib/systemd/user/graphical-session.target.wants/opd2413-lid-suspend.service
+/usr/lib/tmpfiles.d/50-opd2413-mm.conf
+/usr/lib/sysctl.d/50-opd2413-mm.conf
+/usr/lib/systemd/user/plasma-kwin_wayland.service.d/90-opd2413-memory.conf
+/usr/lib/systemd/zram-generator.conf.d/90-opd2413.conf
 /etc/kernel/install.d/51-dracut-rescue.install

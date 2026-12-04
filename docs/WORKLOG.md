@@ -3032,3 +3032,45 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   - 用户重启平板后实测浏览器双指滚动正常、偶发退化为单指移动的问题未再复现；
   - 只读复核：`uname -r = 7.2.15-50.opd2413`、`rpm -q libinput = libinput-1.32.0-1.fc45.opd2413.2.aarch64`、`rpm -V libinput` 零输出、`systemctl is-system-running = running`、`0 failed`、SELinux `Enforcing`、本次启动 `0 avc: denied`；
   - `grep libinput /proc/$(pidof kwin_wayland)/maps` 确认 `kwin_wayland` 已干净映射新版 `/usr/lib64/libinput.so.10.13.0`；KWin D-Bus `/org/kde/KWin/InputDevice/event6` 核验 `scrollTwoFinger=true`、`tapToClick=true`、`disableWhileTyping=false`、`naturalScroll=true`。
+
+## 2026-12-05
+
+### Firefox 并发/动画网页数秒定格根因定位与内存/DRM 竞态修复（`opd2413-device-0.1-16` + `kernel-opd2413-7.2.15-51.opd2413`，`真机通过`）
+
+- **问题现象与实机取证：**
+  1. 用户报告在 Firefox 并发加载网页动画或同时打开多个标签时会出现长达数秒的卡顿，严重时连鼠标光标也一并定格；停止 `droidloom`（空出约 `5.4 GiB` `MemAvailable`）后打开 `https://music.163.com/#/download` 仍可稳定复现。
+  2. 只读现场排查与 25 s / 100 ms 采样（含 `FB46`/`C214`、GPU/CPU 频率、`uart`/`dpu`/`gpu` 中断、PSI 与 `/proc/vmstat` 对比）锁定主因与协同因素：
+     - **主因（THP 同步整理与假性高阶直接回收风暴）**：原运行配置为 `transparent_hugepage/enabled = [madvise]`、`defrag = [madvise]`、`vm.watermark_scale_factor = 10`、`vm.page-cluster = 3`、`zram0` 使用 `zstd` 压缩。浏览器及 WebExtensions 大量申请 `MADV_HUGEPAGE`（`AnonHugePages = 2.67 GiB`），而 `/proc/buddyinfo` 中 `DMA` 与 `Normal` Zone 的 `order-9`/`order-10` 空闲块均为 `0`，致使即便尚有 `4.6–6.0 GiB` `MemAvailable`，分配路径仍反复同步陷入内存整理与直接回收（`00:31–00:47` 无 `droidloom` 的 16 分钟内 `allocstall_movable` 增加 `+34,232`、`compact_stall` 增加 `+18,590`、失败率 `80.1%`），并经 `msm_gem_shrinker` 驱逐 GPU BO。
+     - **连带鼠标定格与 KWin 日志报错**：本机硬件光标平面（`plane 214`/`235`）未启用，指针更新完全依赖 KWin 主 GLES 合成与 `plane 46` 翻页。采样于 `t=11.3 s` 直接捕到 `kwin_wayland` 主线程进入不可中断睡眠 `D`（`M:D1`），KWin 本身有 `49 MiB` 被换出至 `zram0`，且本次启动累计录得 `7` 次 `Failed to allocate a graphics buffer for a swapchain` 与 `20+` 次 `Atomic commit failed: EBUSY`（`7.2.15-50` 的 `msm_atomic_commit_tail()` 在 `drm_atomic_helper_commit_hw_done()` 前即调用 `complete_commit()` 发送翻页事件）。
+- **方案 1 热验证结果（`2026-12-05 01:06–01:08`，`真机通过`）：**
+  - 仅在运行时临时写入 `transparent_hugepage/defrag = never`、`vm.watermark_scale_factor = 150`、`vm.page-cluster = 0`：
+    - 静置 3 秒窗口：`allocstall_normal` / `allocstall_movable` / `compact_stall` / `compact_fail` / `pgscan_direct` 与内存 PSI 增量全部归 `0`；
+    - 用户随后在 Firefox 实测多标签并发及动画页面（含 `https://music.163.com/#/download`），确认“看着确实流畅了，没有卡顿”；两分钟压测期 `compact_stall` 仅涨 `+4` 次，内存 PSI `full avg10 = 0.03`、`avg60 = 0.16`。
+- **方案 2 + 方案 3 变更与离线构建验证：**
+  1. **设备包 `opd2413-device-0.1-16.noarch.rpm`**：
+     - 新增 [device/tmpfiles.d/50-opd2413-mm.conf](../device/tmpfiles.d/50-opd2413-mm.conf)（开机设 `/sys/kernel/mm/transparent_hugepage/defrag = never`）；
+     - 新增 [device/sysctl.d/50-opd2413-mm.conf](../device/sysctl.d/50-opd2413-mm.conf)（`vm.watermark_scale_factor = 150`、`vm.page-cluster = 0`）；
+     - 新增 [device/systemd/plasma-kwin_wayland.service.d/90-opd2413-memory.conf](../device/systemd/plasma-kwin_wayland.service.d/90-opd2413-memory.conf)（`MemorySwapMax=0`，防止 `kwin_wayland` 被换出）；
+     - 新增 [device/systemd/zram-generator.conf.d/90-opd2413.conf](../device/systemd/zram-generator.conf.d/90-opd2413.conf)（`[zram0]` `compression-algorithm = lz4`）；
+     - 更新 [opd2413-device.spec](../packaging/opd2413-device/opd2413-device.spec) 后执行 `./tools/build-device-rpms.sh 0.1 16`，产出 `out/rpmbuild/RPMS/noarch/opd2413-device-0.1-16.noarch.rpm`（`29K`，SHA-256 `60cefefc430a3272c0ae913077614d87c2a1e0c37f74deaff4962a973b8a9596`），`rpm -qlp` diff 确认仅新增上述 4 个文件。
+  2. **内核 `kernel-opd2413-7.2.15-51.opd2413`**：
+     - 参照 `Zaviya` `kernel-elden/patches/0007` 刷新零偏移补丁 [2456](../kernel/opd2413-7.2/patches/2456-drm-msm-signal-hw_done-before-sending-the-page-flip-.patch)（`reverse dry-run -F0` 通过）并登记至 [series](../kernel/opd2413-7.2/patches/series)、[kernel/PATCHES.md](../kernel/PATCHES.md) 与 [kernel/opd2413-7.2/README.md](../kernel/opd2413-7.2/README.md)；
+     - 于 `localhost/opd2413-builder-kernel:fc45` 从 `build50` 增量克隆 `build51` 编译（日志 `out/m3k/build51.log`），3 个修改文件（`dpu_crtc.o`、`dpu_kms.o`、`msm_atomic.o`）在 `KCFLAGS=-Werror` 下零警告通过；
+     - 校验 `sm8750-oneplus-pad2pro.dtb` SHA-256（`238ba743288722af635177209e6568636185ceff33694e582b8956cd45e62280`）与 `-50` 逐字节一致、`vmlinuz` / `System.map` 含 `dpu_crtc_complete_flip` 与 `dpu_kms_complete_flip` 及 `.BTF`、模块 `vermagic = 7.2.15-51.opd2413` 含 `.BTF`；
+     - 打包产出 `out/rpmbuild/RPMS/aarch64/kernel-opd2413-7.2.15-51.opd2413.aarch64.rpm`（`42M`，SHA-256 `7c369c3bc9d3d1a4f5243d642ef8b9e574e4ca030341b3864d6ea09f446f40d9`）。
+- **预装机计划、写入范围与冷启动验收判据（安装前登记）：**
+  1. **写入范围**：升级 `opd2413-device-0.1-16`；卸载最旧回退内核 `kernel-opd2413-7.2.15-45.opd2413` 释放 ESP（保留 `-49` 与当前默认 `-50`），随后 `rpm -ivh --nosignature` 安装 `kernel-opd2413-7.2.15-51.opd2413` 并以 `boot-select next` 设 `-51` 为一次性启动入口（`loader_default` 保持 `-50`，不修改 `KSHIM.CHO`、GPT 或 `boot_b`）。
+  2. **冷启动验收判据**：
+     - `uname -r = 7.2.15-51.opd2413`，`rpm -q opd2413-device = opd2413-device-0.1-16.noarch` 且 `rpm -V` 零异常，SELinux `Enforcing` 且无相关 AVC；
+     - `/sys/kernel/mm/transparent_hugepage/defrag = [never]`、`vm.watermark_scale_factor = 150`、`vm.page-cluster = 0`；
+     - `/sys/block/zram0/comp_algorithm` 生效 `[lz4]`；
+     - `plasma-kwin_wayland.service` cgroup `memory.swap.max = 0`；
+     - 浏览器并发/动画页（含网易云下载页）无假死卡顿，且本次启动 `journalctl` 中 `kwin_wayland` 零新增 `Atomic commit failed: EBUSY` 及异常 swapchain 分配失败。
+- **实机预装机与重启前核验（`2026-12-05 01:21`，`离线通过` / 已部署待冷启动验收）：**
+  1. **设备包升级**：执行 `dnf --disablerepo='*' upgrade -y` 安装 `opd2413-device-0.1-16.noarch.rpm`，`rpm -q opd2413-device` 为 `opd2413-device-0.1-16.noarch`、`rpm -V opd2413-device` 零异常；`systemd-tmpfiles --create`、sysctl、`plasma-kwin_wayland.service` drop-in（`MemorySwapMax=0`）与 `zram-generator`（`rc=0` 零警告）均核验通过。
+  2. **内核安装与引导校验**：先卸载最旧回退 `kernel-opd2413-7.2.15-45.opd2413`（ESP 释放至 `247M / 512M`），随后 `rpm -ivh --nosignature` 安装 `kernel-opd2413-7.2.15-51.opd2413.aarch64.rpm`（`kernel-install` / `dracut` 正常完成，现保留 `-49`/`-50`/`-51` 三版本，ESP 为 `370M / 512M`，空闲 `143M`）。`fedora-7.2.15-51.opd2413.conf` 的 `options` 与 `-50` 逐字一致，`/boot/efi/KSHIM.CHO` SHA-256（`c8e09f6d...`）及 `1 extent found` 不变，SELinux `Enforcing` 且 `ausearch -m avc -ts recent` 零匹配。
+  3. **一次性启动设定**：执行 `boot-select next fedora-7.2.15-51.opd2413.conf`，`boot-select status` 确认 `pending_next` 指向 `-51`、`previous_default` 为 `fedora-7.2.15-50.opd2413.conf`，待用户重启平板进行冷启动验证。
+- **冷启动真机验收与固化默认启动（`2026-12-05 07:53–07:55`，`真机通过`）：**
+  1. **系统与配置只读复核**：重启后 `uname -r = 7.2.15-51.opd2413`、`rpm -q opd2413-device = opd2413-device-0.1-16.noarch` 且 `rpm -V opd2413-device` 零输出、`systemctl is-system-running = running`、`0 failed`、SELinux `Enforcing` 且本次启动 `0 avc: denied`；`/sys/kernel/mm/transparent_hugepage/defrag = [never]`、`vm.watermark_scale_factor = 150`、`vm.page-cluster = 0`、`vm.swappiness = 60`、`/sys/block/zram0/comp_algorithm = [lz4]`；`plasma-kwin_wayland.service` cgroup `memory.swap.max = 0` 且 `VmSwap = 0 kB`。
+  2. **阻塞计数与日志核验**：`allocstall_normal` / `allocstall_movable` / `compact_stall` / `compact_fail` / `pgscan_direct` 均 `0`；内存 PSI `0.00`；`journalctl --user -b -u plasma-kwin_wayland.service` 中 `EBUSY = 0`、swapchain 分配失败 `= 0`，内核 `err..emerg` 零 DRM/DPU/Oops 异常。
+  3. **固化默认内核**：经用户确认后执行 `boot-select default fedora-7.2.15-51.opd2413.conf`，`boot-select status` 核验 `loader_default = booted_entry = "fedora-7.2.15-51.opd2413.conf"`、`pending_next = null`（保留 `-50`/`-49` 作回退），`/boot/efi/KSHIM.CHO` SHA-256（`c8e09f6d...`）与 `1 extent found` 不变。
