@@ -1,0 +1,57 @@
+From 07414e15d1bcf1bfa3e5aa6a82663c460b30d2a9 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 15:41:33 +0800
+Subject: [PATCH] ASoC: wcd-common: handle interrupts without a local regmap
+
+The RX SoundWire slave forwards its interrupt to the shared codec IRQ but
+has no local regmap. Always forward that interrupt before checking regmap.
+Return success for that RX callback and propagate read errors on TX rather
+than test uninitialized status. SoundWire callbacks return zero on success.
+
+Adapted from the WCD938x fix fedb35fd3a6af14e9af58ab0699556be032ad12f
+in the SM8450 tree; WCD939x uses the same logic through wcd-common.
+
+Co-Authored-By: gpt-6-astra <noreply@openai.com>
+---
+ sound/soc/codecs/wcd-common.c | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd-common.c b/sound/soc/codecs/wcd-common.c
+index 9016e9745..cdc940cc1 100644
+--- a/sound/soc/codecs/wcd-common.c
++++ b/sound/soc/codecs/wcd-common.c
+@@ -127,16 +127,27 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
+ {
+ 	struct regmap *regmap = dev_get_regmap(&slave->dev, NULL);
+ 	u32 sts1, sts2, sts3;
++	int ret;
+ 
+ 	do {
+ 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
+-		regmap_read(regmap, wcd_intr_status0, &sts1);
+-		regmap_read(regmap, wcd_intr_status1, &sts2);
+-		regmap_read(regmap, wcd_intr_status2, &sts3);
++
++		/* RX has no local regmap; its shared interrupt is handled above. */
++		if (!regmap)
++			return 0;
++		ret = regmap_read(regmap, wcd_intr_status0, &sts1);
++		if (ret)
++			return ret;
++		ret = regmap_read(regmap, wcd_intr_status1, &sts2);
++		if (ret)
++			return ret;
++		ret = regmap_read(regmap, wcd_intr_status2, &sts3);
++		if (ret)
++			return ret;
+ 
+ 	} while (sts1 || sts2 || sts3);
+ 
+-	return IRQ_HANDLED;
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(wcd_interrupt_callback);
+ 
+-- 
+2.56.1
+

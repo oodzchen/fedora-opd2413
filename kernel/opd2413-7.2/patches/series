@@ -147,3 +147,6 @@
 2453-drm-msm-dp-avoid-redundant-retrain-and-allow-oob-hpd.patch
 2454-drm-msm-dp-sync-downshifted-link-caps-and-renegotia.patch
 
+# SoundWire s2idle resume Oops fix: WCD939x RX slave has no local regmap
+2455-ASoC-wcd-common-handle-interrupts-without-a-local-re.patch
+
