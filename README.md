@@ -7,14 +7,14 @@ Fedora 系统软件由 `dnf` 原样管理，设备适配通过独立的内核与
 ## 当前支持情况
 
 - **基础与显示**：Adreno 830 硬件渲染（stock Mesa）、120/60/30 Hz 刷新率切换、Night Light 色温调节、DPMS 熄屏断电、亮度调节
-- **输入与外设**：触控、Pogo 磁吸键盘与触控板、s2idle 休眠与开盖/键盘唤醒
+- **输入与外设**：触控、Pogo 磁吸键盘与触控板、一加智能手写笔（`CPS8601` 磁吸充电与吸附提醒、`NT36536` 压感/倾角/防误触、蓝牙自动配对与电量显示）、s2idle 休眠与开盖/键盘唤醒
 - **连接与音频**：Wi-Fi（含 5 GHz AP）、蓝牙、扬声器、麦克风
 - **多媒体与传感器**：H.264/HEVC 视频硬解、自动旋转 / 环境光 / 陀螺仪 / 指南针、前后摄像头基础拍照录像
 - **特色适配**：
   - [opd-netshare](netshare/)：手机蓝牙唤醒 + 5 GHz Wi-Fi Direct 自动共享移动网络
   - [opd2413-face](packaging/opd2413-face/)：锁屏与 `sudo`/`polkit` 原生人脸解锁
 
-> **已知局限**：手写笔不在适配范围内；后摄物理自动对焦（`cn3927`）暂不可用；9 V 充电正常，PPS 快充待测。完整状态见 [docs/STATUS.md](docs/STATUS.md) 与 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)。
+> **已知局限**：手写笔已完成内核与桌面适配构建（`离线通过`，待真机装机实测压感/磁吸充电）；9 V 充电正常，PPS 快充待测。完整状态见 [docs/STATUS.md](docs/STATUS.md) 与 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)。
 
 ---
 
@@ -65,7 +65,7 @@ Fedora 系统软件由 `dnf` 原样管理，设备适配通过独立的内核与
 
 - **ArmadaOS**：[oodzchen/armada](https://github.com/oodzchen/armada)（`oneplus-pad-2-pro` 分支）— 双启动分区方案、U-Boot 与基础内核移植
 - **kShimC**：[oodzchen/kShimC](https://github.com/oodzchen/kShimC) — `boot_b` 启动菜单与 ColorOS / Linux 双启动切换
-- **erhai（OnePlus Pad 2 Pro Mainline）**：[yzddmr6/onepluspad-2pro-mainline](https://github.com/yzddmr6/onepluspad-2pro-mainline) 与 `linux-sm8750-erhai` — 7.2 内核特性（休眠、充电、蓝牙、摄像头、传感器、合盖等）的主要参考来源
+- **erhai（OnePlus Pad 2 Pro Mainline）**：[yzddmr6/onepluspad-2pro-mainline](https://github.com/yzddmr6/onepluspad-2pro-mainline) 与 [yzddmr6/linux-sm8750](https://github.com/yzddmr6/linux-sm8750)（原 `linux-sm8750-erhai` 已归档）— 内核特性（休眠、充电、蓝牙、摄像头、传感器、合盖、手写笔无线充电等）的主要参考来源
 - **其他上游参考**：[linux-msm/hexagonrpc](https://github.com/linux-msm/hexagonrpc)、[xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline) / [xiaomipad-6pro-mainline](https://github.com/yzddmr6/xiaomipad-6pro-mainline)（SSC 传感器栈）、[opencv/opencv_zoo](https://github.com/opencv/opencv_zoo)（YuNet / SFace 人脸识别模型）
 
 ## 许可证

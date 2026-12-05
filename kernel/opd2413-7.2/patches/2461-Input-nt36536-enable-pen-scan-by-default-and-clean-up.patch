@@ -1,0 +1,87 @@
+From b6fa42deb7000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 01:30:00 +0800
+Subject: [PATCH] Input: nt36536: enable pen scan by default and clean up unused state
+
+Combined from yzddmr6/linux-sm8750 commits a6daad1122 ("Input: nt36536:
+remove unused firmware state and annotate the shared ID table") and
+b6fa42deb7 ("Input: nt36536 - enable scanning on pen-capable boards by
+default").
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Co-Authored-By: gpt-6-astra <noreply@openai.com>
+Signed-off-by: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+---
+diff --git a/Documentation/ABI/testing/sysfs-driver-input-nt36536 b/Documentation/ABI/testing/sysfs-driver-input-nt36536
+--- a/Documentation/ABI/testing/sysfs-driver-input-nt36536
++++ b/Documentation/ABI/testing/sysfs-driver-input-nt36536
+@@ -5,9 +5,8 @@
+ Description:
+ 		Reading returns whether the NT36536 touchscreen controller
+ 		has been asked to scan for an active pen, 0 or 1.  Writing a
+-		boolean turns pen scanning on or off.  The default is off:
+-		scanning costs power and the controller does not report the
+-		pen without it.  The setting survives the firmware reload
++		boolean turns pen scanning on or off.  Scanning is enabled
++		by default.  The setting survives the firmware reload
+ 		that follows every panel power up.
+ 
+ 		The attribute only exists when the devicetree declares
+diff --git a/drivers/input/touchscreen/nt36536/nt36536.c b/drivers/input/touchscreen/nt36536/nt36536.c
+--- a/drivers/input/touchscreen/nt36536/nt36536.c
++++ b/drivers/input/touchscreen/nt36536/nt36536.c
+@@ -724,6 +724,7 @@
+ 	ts->int_trigger_type = INT_TRIGGER_TYPE;
+ 
+ 	ts->pen_support = device_property_read_bool(dev, "novatek,pen-support");
++	ts->pen_scan = ts->pen_support;
+ 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
+ 
+ 	SWRST_N8_ADDR = trim_id_table[0].hwinfo->hw_regs->swrst_sif_addr;
+@@ -1289,13 +1290,8 @@
+ }
+ 
+ /*
+- * The vendor stack sends the pen scan command only once a pen has connected
+- * over Bluetooth, and turns it off again when the pen goes away, so the
+- * firmware is not expected to report a pen before it.  Here the decision is
+- * left to userspace through the pen_scan attribute, off by default so the
+- * sensor does not spend power on a pen that is not there.  A downloaded
+- * firmware starts with scanning off, so the setting is restored after each
+- * download.  Called with ts->lock held.
++ * Downloaded firmware starts with scanning off. Restore the requested
++ * setting after every firmware download. Called with ts->lock held.
+  */
+ static int nvt_set_pen_scan(bool enable)
+ {
+diff --git a/drivers/input/touchscreen/nt36536/nt36536_fw_update.c b/drivers/input/touchscreen/nt36536/nt36536_fw_update.c
+--- a/drivers/input/touchscreen/nt36536/nt36536_fw_update.c
++++ b/drivers/input/touchscreen/nt36536/nt36536_fw_update.c
+@@ -497,7 +497,6 @@
+ static int32_t nvt_write_firmware(const u8 *fwdata, size_t fwsize)
+ {
+ 	uint32_t list = 0;
+-	char *name;
+ 	uint32_t BIN_addr, SRAM_addr, size;
+ 	int32_t ret = 0;
+ 
+@@ -508,7 +507,6 @@
+ 		SRAM_addr = bin_map[list].SRAM_addr;
+ 		size = bin_map[list].size;
+ 		BIN_addr = bin_map[list].BIN_addr;
+-		name = bin_map[list].name;
+ 
+ 		/* Check data size */
+ 		if ((BIN_addr + size) > fwsize) {
+diff --git a/drivers/input/touchscreen/nt36536/nt36536_mem_map.h b/drivers/input/touchscreen/nt36536/nt36536_mem_map.h
+--- a/drivers/input/touchscreen/nt36536/nt36536_mem_map.h
++++ b/drivers/input/touchscreen/nt36536/nt36536_mem_map.h
+@@ -381,7 +381,7 @@
+  * Match order and id/mask values follow the vendor module trim_id_table.
+  * NT36536 entries come first so an NT36532 id never shadows them.
+  */
+-static const struct nvt_ts_trim_id_table trim_id_table[] = {
++static const struct nvt_ts_trim_id_table trim_id_table[] __maybe_unused = {
+ 	{.id = {0x14, 0xFF, 0xFF, 0x23, 0x65, 0x03}, .mask = {1, 0, 0, 1, 1, 1},
+ 		.mmap = &NT36536_single_memory_map, .mmap_casc = &NT36536_cascade_memory_map, .hwinfo = &NT36536_hw_info},
+ 	{.id = {0x15, 0x0E, 0xFF, 0x23, 0x65, 0x03}, .mask = {1, 1, 0, 1, 1, 1},

@@ -42,4 +42,5 @@ grep -v '^#' %{SOURCE0} > %{buildroot}/usr/share/opd2413/firmware.sha256
 /usr/lib/firmware/ath12k/WCN7860
 /usr/lib/firmware/qca/gngbtfw20.mbn
 /usr/lib/firmware/qca/gngbtnv20.bin
+/usr/lib/firmware/wireless_pen
 /usr/share/opd2413/firmware.sha256

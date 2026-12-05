@@ -20,7 +20,7 @@ Fedora 下的状态统一记在 [STATUS.md](STATUS.md)，这里只记器件和�
 | 键盘套 | Pogo 键盘 + 触控板，UART；脱离后可走蓝牙 | 键盘和触控板真机通过 | 键盘可用，手势待测 | Armada 驱动；休眠重连、顶排键、合盖参考 erhai |
 | 合盖 | 霍尔 BU52053 | 未做 | 可用 | erhai |
 | 电源键、音量键 | PMIC PON、GPIO | 未验收 | 可用 | Armada DTS + erhai 策略 |
-| 手写笔 | NT36536 笔输入、CPS8601 无线充电（I2C 0x41）、`wireless_pen_glink` | — | 未实现 | **不做**（用户决定） |
+| 手写笔 | NT36536 笔输入（16384 级压感/±60° 倾角/灵敏度/硬件防误触）、CPS8601 磁吸无线充电（I2C 0x41、`hboost`、`cps8601_firmware.bin`）、OPN2405 1 s BLE 自动配对与 GATT 电量、BLE HID `KEY_F21` 侧键自定义、`OPD Pen` 实时监控与 KDE 原生托盘 | 真机通过（OPN2405） | CPS8601 + NT36536 默认扫描 + BLE HID | `yzddmr6/linux-sm8750` + `onepluspad-2pro-mainline` + `opd2413-stylus` |
 
 ## 无线与 USB
 
@@ -64,4 +64,3 @@ Fedora 下的状态统一记在 [STATUS.md](STATUS.md)，这里只记器件和�
 | 原厂相机算法 | `CAMERA_ICP` 固件加 chi-cdk 调参，只有 Android HAL 能驱动 |
 | Widevine / HDCP | TEE |
 | NFC | ColorOS 里注册了 `oplus-nfc-chipset` 驱动，本机是否有该硬件未确认；不在范围内 |
-| 手写笔 | 用户决定忽略 |

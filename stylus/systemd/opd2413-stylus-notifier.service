@@ -1,0 +1,13 @@
+[Unit]
+Description=OnePlus Smart Stylus desktop notifications (OPD2413)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/opd2413/stylus-notifier
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

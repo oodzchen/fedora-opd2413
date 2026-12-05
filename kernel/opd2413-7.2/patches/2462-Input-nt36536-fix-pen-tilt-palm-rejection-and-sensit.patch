@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Colin <colin@opd2413.local>
+Date: Sat, 5 Dec 2026 10:25:00 +0800
+Subject: [PATCH] Input: nt36536: fix pen tilt orientation, palm rejection, and sensitivity controls
+
+Extend the NT36536 SPI touchscreen/pen driver based on the OnePlus vendor
+driver (nvt_drivers_nt36536_noflash):
+- Sign-extend signed 8-bit pen tilt bytes (point_data[73..74]) and apply
+  pen_prop invert_x/invert_y/swap_x_y before clamping to [-60, 60].
+- Honor firmware STATUS_FINGER_PALM (0x05) and STATUS_FINGER_HOLD (0x06)
+  to cancel spurious palm touches even if slot id is out of range, plus an
+  optional strict pen_palm_reject sysfs toggle blocking all touch events
+  while an active pen frame is reported.
+- Capture pen battery percentage from point_data[78] into pen_battery RO
+  sysfs attribute when valid (1..100).
+- Support 2-argument extended host commands (0x7F sub_cmd arg) and expose
+  pen_mode (havon/maxeye/maxeye2/sunwoda/maxeye3), pen_jitter_level (0x25),
+  touch_sensitive_level (0x0C), and touch_smooth_level (0x0D) sysfs knobs,
+  restored automatically across firmware downloads and panel resumes.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+diff --git a/drivers/input/touchscreen/nt36536/nt36536.c b/drivers/input/touchscreen/nt36536/nt36536.c
+--- a/drivers/input/touchscreen/nt36536/nt36536.c
++++ b/drivers/input/touchscreen/nt36536/nt36536.c
+@@ -725,6 +725,12 @@
+ 
+ 	ts->pen_support = device_property_read_bool(dev, "novatek,pen-support");
+ 	ts->pen_scan = ts->pen_support;
++	ts->pen_mode_cmd = NVT_EXT_PEN_SCAN_ON;
++	ts->pen_jitter_level = -1;
++	ts->touch_sensitive_level = -1;
++	ts->touch_smooth_level = -1;
++	ts->pen_palm_reject = false;
++	ts->pen_battery = -1;
+ 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
+ 
+ 	SWRST_N8_ADDR = trim_id_table[0].hwinfo->hw_regs->swrst_sif_addr;
+@@ -850,15 +856,19 @@
+ #endif /* MT_PROTOCOL_B */
+ 	int32_t i = 0;
+ 	int32_t finger_cnt = 0;
++	bool palm_detected = false;
++	bool finger_hold = false;
++	bool pen_active_frame = false;
+ 	uint8_t pen_format_id = 0;
+ 	uint32_t pen_x = 0;
+ 	uint32_t pen_y = 0;
+ 	uint32_t pen_pressure = 0;
+ 	uint32_t pen_distance = 0;
+-	int8_t pen_tilt_x = 0;
+-	int8_t pen_tilt_y = 0;
++	int32_t pen_tilt_x = 0;
++	int32_t pen_tilt_y = 0;
+ 	uint32_t pen_btn1 = 0;
+ 	uint32_t pen_btn2 = 0;
++	uint8_t pen_bat = 0;
+ 
+ 	mutex_lock(&ts->lock);
+ 
+@@ -898,14 +908,29 @@
+ 	}
+ 
+ 	finger_cnt = 0;
++	pen_active_frame = ts->pen_support && ts->pen_input_dev_enable &&
++			   !ts->pen_is_charge && point_data[66] == 0x01;
+ 
+ 	for (i = 0; i < ts->max_touch_num; i++) {
++		u8 point_status;
++
+ 		position = 1 + 6 * i;
++		point_status = point_data[position] & 0x07;
++		if (point_status == NVT_TOUCH_STATUS_PALM) {
++			palm_detected = true;
++			continue;
++		}
++		if (point_status == NVT_TOUCH_STATUS_HOLD)
++			finger_hold = true;
++
+ 		input_id = (uint8_t)(point_data[position + 0] >> 3);
+ 		if ((input_id == 0) || (input_id > ts->max_touch_num))
+ 			continue;
+ 
+-		if (((point_data[position] & 0x07) == 0x01) || ((point_data[position] & 0x07) == 0x02)) {	//finger down (enter & moving)
++		if (palm_detected || (pen_active_frame && READ_ONCE(ts->pen_palm_reject)))
++			continue;
++
++		if ((point_status == 0x01) || (point_status == 0x02)) {	//finger down (enter & moving)
+ #if NVT_TOUCH_ESD_PROTECT
+ 			/* update interrupt timer */
+ 			irq_timer = jiffies;
+@@ -968,6 +993,12 @@
+ 		}
+ 	}
+ 
++	if (palm_detected || (pen_active_frame && READ_ONCE(ts->pen_palm_reject)) ||
++	    (finger_cnt == 0 && finger_hold)) {
++		memset(press_id, 0, sizeof(press_id));
++		finger_cnt = 0;
++	}
++
+ #if MT_PROTOCOL_B
+ 	for (i = 0; i < ts->max_touch_num; i++) {
+ 		if (press_id[i] != 1) {
+@@ -1016,11 +1047,22 @@
+ 				pen_pressure = (uint32_t)(point_data[71] << 8) + (uint32_t)(point_data[72]);
+ 				pen_pressure = min(pen_pressure,
+ 						   ts->variant->pen_pressure_max);
+-				pen_tilt_x = (int32_t)point_data[73];
+-				pen_tilt_y = (int32_t)point_data[74];
++				pen_tilt_x = (int32_t)(int8_t)point_data[73];
++				pen_tilt_y = (int32_t)(int8_t)point_data[74];
++				if (ts->pen_prop.invert_x)
++					pen_tilt_x = -pen_tilt_x;
++				if (ts->pen_prop.invert_y)
++					pen_tilt_y = -pen_tilt_y;
++				if (ts->pen_prop.swap_x_y)
++					swap(pen_tilt_x, pen_tilt_y);
++				pen_tilt_x = clamp_t(int32_t, pen_tilt_x, PEN_TILT_MIN, PEN_TILT_MAX);
++				pen_tilt_y = clamp_t(int32_t, pen_tilt_y, PEN_TILT_MIN, PEN_TILT_MAX);
+ 				pen_distance = (uint32_t)(point_data[75] << 8) + (uint32_t)(point_data[76]);
+ 				pen_btn1 = (uint32_t)(point_data[77] & 0x01);
+ 				pen_btn2 = (uint32_t)((point_data[77] >> 1) & 0x01);
++				pen_bat = point_data[78];
++				if (pen_bat >= 1 && pen_bat <= 100)
++					WRITE_ONCE(ts->pen_battery, pen_bat);
+ 
+ 				touchscreen_report_pos(ts->pen_input_dev,
+ 						       &ts->pen_prop, pen_x,
+@@ -1254,7 +1296,7 @@
+  * firmware to clear the byte.  The caller holds ts->lock and the firmware is
+  * running.
+  */
+-static int nvt_ext_cmd(u8 sub_cmd)
++static int nvt_ext_cmd_args(u8 sub_cmd, bool has_arg, u8 arg)
+ {
+ 	u8 buf[4] = {0};
+ 	int ret;
+@@ -1269,7 +1311,8 @@
+ 			buf[0] = EVENT_MAP_HOST_CMD;
+ 			buf[1] = NVT_CMD_EXT;
+ 			buf[2] = sub_cmd;
+-			ret = CTP_SPI_WRITE(ts->client, buf, 3);
++			buf[3] = arg;
++			ret = CTP_SPI_WRITE(ts->client, buf, has_arg ? 4 : 3);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -1289,6 +1332,40 @@
+ 	return -ETIMEDOUT;
+ }
+ 
++static int nvt_ext_cmd(u8 sub_cmd)
++{
++	return nvt_ext_cmd_args(sub_cmd, false, 0);
++}
++
++static int nvt_ext_cmd2(u8 sub_cmd, u8 arg)
++{
++	return nvt_ext_cmd_args(sub_cmd, true, arg);
++}
++
++struct nvt_pen_mode_map {
++	const char *name;
++	u8 cmd;
++};
++
++static const struct nvt_pen_mode_map nvt_pen_modes[] = {
++	{ "havon",   NVT_EXT_PEN_SCAN_ON },
++	{ "maxeye",  NVT_EXT_PEN_MODE_2ND_ON },
++	{ "maxeye2", NVT_EXT_PEN_MODE_3RD_ON },
++	{ "sunwoda", NVT_EXT_PEN_MODE_4TH_ON },
++	{ "maxeye3", NVT_EXT_PEN_MODE_5TH_ON },
++};
++
++static const char *nvt_pen_mode_name(u8 cmd)
++{
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(nvt_pen_modes); i++) {
++		if (nvt_pen_modes[i].cmd == cmd)
++			return nvt_pen_modes[i].name;
++	}
++	return "havon";
++}
++
+ /*
+  * Downloaded firmware starts with scanning off. Restore the requested
+  * setting after every firmware download. Called with ts->lock held.
+@@ -1296,21 +1373,42 @@
+ static int nvt_set_pen_scan(bool enable)
+ {
+ 	int ret;
++	u8 cmd = enable ? ts->pen_mode_cmd : NVT_EXT_PEN_SCAN_OFF;
+ 
+-	ret = nvt_ext_cmd(enable ? NVT_EXT_PEN_SCAN_ON : NVT_EXT_PEN_SCAN_OFF);
++	ret = nvt_ext_cmd(cmd);
+ 	if (ret)
+-		NVT_ERR("failed to turn pen scan %s: %d\n",
+-			enable ? "on" : "off", ret);
++		NVT_ERR("failed to turn pen scan %s (0x%02x): %d\n",
++			enable ? "on" : "off", cmd, ret);
+ 	else
+-		NVT_LOG("pen scan %s\n", enable ? "on" : "off");
++		NVT_LOG("pen scan %s (0x%02x)\n", enable ? "on" : "off", cmd);
+ 
+ 	return ret;
+ }
+ 
+ static void nvt_restore_pen_scan(void)
+ {
++	int ret;
++
+ 	if (ts->pen_input_dev && ts->pen_scan)
+ 		nvt_set_pen_scan(true);
++	if (ts->pen_input_dev && ts->pen_jitter_level >= 0) {
++		ret = nvt_ext_cmd2(NVT_EXT_PEN_JITTER_LEVEL, ts->pen_jitter_level);
++		if (ret)
++			NVT_ERR("failed to restore pen_jitter_level %d: %d\n",
++				ts->pen_jitter_level, ret);
++	}
++	if (ts->touch_sensitive_level >= 0) {
++		ret = nvt_ext_cmd2(NVT_EXT_JITTER_LEVEL, ts->touch_sensitive_level);
++		if (ret)
++			NVT_ERR("failed to restore touch_sensitive_level %d: %d\n",
++				ts->touch_sensitive_level, ret);
++	}
++	if (ts->touch_smooth_level >= 0) {
++		ret = nvt_ext_cmd2(NVT_EXT_SMOOTH_LEVEL, ts->touch_smooth_level);
++		if (ret)
++			NVT_ERR("failed to restore touch_smooth_level %d: %d\n",
++				ts->touch_smooth_level, ret);
++	}
+ }
+ 
+ static ssize_t pen_scan_show(struct device *dev,
+@@ -1327,7 +1425,7 @@
+ {
+ 	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
+ 	bool enable;
+-	int ret;
++	int ret = 0;
+ 
+ 	ret = kstrtobool(buf, &enable);
+ 	if (ret)
+@@ -1345,8 +1443,165 @@
+ }
+ static DEVICE_ATTR_RW(pen_scan);
+ 
++static ssize_t pen_mode_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n",
++			nvt_pen_mode_name(READ_ONCE(ts_core->pen_mode_cmd)));
++}
++
++static ssize_t pen_mode_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++	size_t i;
++	u8 cmd = 0;
++	int ret = 0;
++
++	for (i = 0; i < ARRAY_SIZE(nvt_pen_modes); i++) {
++		if (sysfs_streq(buf, nvt_pen_modes[i].name)) {
++			cmd = nvt_pen_modes[i].cmd;
++			break;
++		}
++	}
++	if (!cmd)
++		return -EINVAL;
++
++	mutex_lock(&ts_core->lock);
++	WRITE_ONCE(ts_core->pen_mode_cmd, cmd);
++	if (ts_core->pen_scan && READ_ONCE(ts_core->touch_awake))
++		ret = nvt_set_pen_scan(true);
++	mutex_unlock(&ts_core->lock);
++
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(pen_mode);
++
++static ssize_t pen_palm_reject_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts_core->pen_palm_reject));
++}
++
++static ssize_t pen_palm_reject_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(ts_core->pen_palm_reject, enable);
++	return count;
++}
++static DEVICE_ATTR_RW(pen_palm_reject);
++
++static ssize_t pen_battery_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts_core->pen_battery));
++}
++static DEVICE_ATTR_RO(pen_battery);
++
++static ssize_t nvt_level_store(struct nvt_ts_data *ts_core, int *field,
++			       u8 sub_cmd, const char *buf, size_t count)
++{
++	int val;
++	int ret = 0;
++
++	ret = kstrtoint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val < -1 || val > 255)
++		return -EINVAL;
++
++	mutex_lock(&ts_core->lock);
++	if (val >= 0 && READ_ONCE(ts_core->touch_awake))
++		ret = nvt_ext_cmd2(sub_cmd, (u8)val);
++	if (!ret)
++		WRITE_ONCE(*field, val);
++	mutex_unlock(&ts_core->lock);
++
++	return ret ?: count;
++}
++
++static ssize_t pen_jitter_level_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts_core->pen_jitter_level));
++}
++
++static ssize_t pen_jitter_level_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return nvt_level_store(ts_core, &ts_core->pen_jitter_level,
++			       NVT_EXT_PEN_JITTER_LEVEL, buf, count);
++}
++static DEVICE_ATTR_RW(pen_jitter_level);
++
++static ssize_t touch_sensitive_level_show(struct device *dev,
++					  struct device_attribute *attr,
++					  char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts_core->touch_sensitive_level));
++}
++
++static ssize_t touch_sensitive_level_store(struct device *dev,
++					   struct device_attribute *attr,
++					   const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return nvt_level_store(ts_core, &ts_core->touch_sensitive_level,
++			       NVT_EXT_JITTER_LEVEL, buf, count);
++}
++static DEVICE_ATTR_RW(touch_sensitive_level);
++
++static ssize_t touch_smooth_level_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts_core->touch_smooth_level));
++}
++
++static ssize_t touch_smooth_level_store(struct device *dev,
++					struct device_attribute *attr,
++					const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
++
++	return nvt_level_store(ts_core, &ts_core->touch_smooth_level,
++			       NVT_EXT_SMOOTH_LEVEL, buf, count);
++}
++static DEVICE_ATTR_RW(touch_smooth_level);
++
+ static struct attribute *nvt_ts_attrs[] = {
+ 	&dev_attr_pen_scan.attr,
++	&dev_attr_pen_mode.attr,
++	&dev_attr_pen_palm_reject.attr,
++	&dev_attr_pen_battery.attr,
++	&dev_attr_pen_jitter_level.attr,
++	&dev_attr_touch_sensitive_level.attr,
++	&dev_attr_touch_smooth_level.attr,
+ 	NULL
+ };
+ 
+@@ -1355,7 +1610,12 @@
+ {
+ 	struct nvt_ts_data *ts_core = dev_get_drvdata(kobj_to_dev(kobj));
+ 
+-	return ts_core && ts_core->pen_input_dev ? attr->mode : 0;
++	if (!ts_core)
++		return 0;
++	if (attr == &dev_attr_touch_sensitive_level.attr ||
++	    attr == &dev_attr_touch_smooth_level.attr)
++		return attr->mode;
++	return ts_core->pen_input_dev ? attr->mode : 0;
+ }
+ 
+ static const struct attribute_group nvt_ts_group = {
+diff --git a/drivers/input/touchscreen/nt36536/nt36536.h b/drivers/input/touchscreen/nt36536/nt36536.h
+--- a/drivers/input/touchscreen/nt36536/nt36536.h
++++ b/drivers/input/touchscreen/nt36536/nt36536.h
+@@ -170,6 +170,16 @@
+ 	bool pen_input_dev_enable;
+ 	/* pen scanning requested through sysfs; protected by lock */
+ 	bool pen_scan;
++	/* extended host command sub-command for active pen model */
++	u8 pen_mode_cmd;
++	/* firmware jitter/sensitivity/smoothing parameters (-1 = fw default) */
++	int pen_jitter_level;
++	int touch_sensitive_level;
++	int touch_smooth_level;
++	/* block all touch points while pen is in range */
++	bool pen_palm_reject;
++	/* last battery percentage reported by digitizer frame (1..100, -1 unknown) */
++	int pen_battery;
+ 	int8_t pen_phys[32];
+ 	struct workqueue_struct *event_wq;
+ 	struct work_struct resume_work;
+@@ -200,8 +210,18 @@
+  * (EVENTBUFFER_EXT_CMD, EVENTBUFFER_EXT_PEN_MODE_ON/OFF).
+  */
+ #define NVT_CMD_EXT		0x7F
++#define NVT_EXT_JITTER_LEVEL	0x0C
++#define NVT_EXT_SMOOTH_LEVEL	0x0D
+ #define NVT_EXT_PEN_SCAN_ON	0x10
+ #define NVT_EXT_PEN_SCAN_OFF	0x11
++#define NVT_EXT_PEN_MODE_2ND_ON	0x12
++#define NVT_EXT_PEN_MODE_3RD_ON	0x13
++#define NVT_EXT_PEN_MODE_4TH_ON	0x15
++#define NVT_EXT_PEN_MODE_5TH_ON	0x18
++#define NVT_EXT_PEN_JITTER_LEVEL 0x25
++
++#define NVT_TOUCH_STATUS_PALM	0x05
++#define NVT_TOUCH_STATUS_HOLD	0x06
+ 
+ //---SPI READ/WRITE---
+ #define SPI_WRITE_MASK(a)	(a | 0x80)

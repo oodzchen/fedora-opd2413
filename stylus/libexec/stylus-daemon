@@ -1,0 +1,1500 @@
+#!/usr/bin/python3
+"""OnePlus Smart Stylus system daemon: CPS8601 coil, BlueZ pairing/BAS, NT36536 controls."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import struct
+import sys
+import time
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+try:
+    from gi.repository import GLibUnix
+except ImportError:  # pragma: no cover - fallback for older PyGObject
+    GLibUnix = None
+
+import pyudev
+
+log = logging.getLogger("stylus-daemon")
+
+BUS_NAME = "io.github.opd2413.Stylus"
+OBJ_PATH = "/io/github/opd2413/Stylus"
+IFACE_NAME = "io.github.opd2413.Stylus"
+
+BLUEZ = "org.bluez"
+BLUEZ_DEVICE = BLUEZ + ".Device1"
+BLUEZ_ADAPTER = BLUEZ + ".Adapter1"
+BLUEZ_BATTERY = BLUEZ + ".Battery1"
+BLUEZ_GATT_SVC = BLUEZ + ".GattService1"
+BLUEZ_GATT_CHR = BLUEZ + ".GattCharacteristic1"
+DBUS_PROPS = "org.freedesktop.DBus.Properties"
+DBUS_OM = "org.freedesktop.DBus.ObjectManager"
+
+PEN_OUIS = ("C0:87:06", "F8:6F:DE")
+BATTERY_SVC_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
+BATTERY_CHR_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+
+SYS_INPUT_DIR = Path("/sys/class/input")
+UINPUT_PATH = Path("/dev/uinput")
+VIRTUAL_KBD_NAME = "OPD2413 Stylus Virtual Key"
+STYLUS_HID_PREFIXES = ("oneplus pencil", "oneplus stylo", "oppo pencil", "realme pencil")
+
+EV_SYN = 0x00
+SYN_REPORT = 0x00
+EV_KEY = 0x01
+KEY_F21 = 191
+EVIOCGRAB = 0x40044590
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_SETUP = 0x405C5503
+INPUT_EVENT_STRUCT = struct.Struct("llHHi")
+UINPUT_SETUP_STRUCT = struct.Struct("HHHH80sI")
+
+MODIFIER_CODES = {29, 42, 56, 125}
+KEYMAP: dict[str, int] = {
+    "esc": 1, "escape": 1,
+    "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    "minus": 12, "equal": 13, "backspace": 14, "tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+    "leftbrace": 26, "rightbrace": 27, "enter": 28, "return": 28,
+    "ctrl": 29, "control": 29, "lctrl": 29,
+    "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+    "shift": 42, "lshift": 42,
+    "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "alt": 56, "lalt": 56, "space": 57,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+    "print": 99, "sysrq": 99, "home": 102, "up": 103, "pageup": 104, "pgup": 104,
+    "left": 105, "right": 106, "end": 107, "down": 108, "pagedown": 109, "pgdn": 109,
+    "insert": 110, "delete": 111, "del": 111,
+    "mute": 113, "volumedown": 114, "volumeup": 115,
+    "meta": 125, "super": 125, "win": 125,
+    "nextsong": 163, "playpause": 164, "previoussong": 165,
+    **{f"f{i}": 183 + (i - 13) for i in range(13, 25)},
+}
+
+BUTTON_PRESETS: dict[str, str] = {
+    "eraser": "key:e",
+    "undo": "key:ctrl+z",
+    "redo": "key:ctrl+shift+z",
+    "brush": "key:b",
+    "next": "key:pagedown",
+    "prev": "key:pageup",
+    "playpause": "key:playpause",
+    "screenshot": "cmd:spectacle -r",
+    "f13": "key:f13",
+    "disabled": "disabled",
+    "none": "disabled",
+    "passthrough": "passthrough",
+}
+
+CPS_DRIVER_DIR = Path("/sys/bus/i2c/drivers/cps8601-pen-charger")
+NVT_DRIVER_DIR = Path("/sys/bus/spi/drivers/nt36536")
+DEFAULT_STATE_DIR = Path("/var/lib/opd2413/stylus")
+
+VALID_PEN_MODES = ("havon", "maxeye", "maxeye2", "sunwoda", "maxeye3")
+DEFAULT_CONFIG = {
+    "pen_scan": True,
+    "pen_mode": "havon",
+    "palm_reject": "smart",
+    "pen_jitter_level": -1,
+    "touch_sensitive_level": -1,
+    "touch_smooth_level": -1,
+    "button_action": "key:e",
+}
+
+INTROSPECTION_XML = """
+<node>
+  <interface name="io.github.opd2413.Stylus">
+    <method name="GetStatus">
+      <arg type="s" name="status_json" direction="out"/>
+    </method>
+    <method name="SetConfig">
+      <arg type="s" name="key" direction="in"/>
+      <arg type="s" name="value" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="WakeBluetooth">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="Reconnect">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="StartPairing">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="DumpGatt">
+      <arg type="s" name="gatt_json" direction="out"/>
+    </method>
+    <method name="SimulateButton">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <signal name="DockedChanged">
+      <arg type="b" name="docked"/>
+      <arg type="i" name="battery"/>
+      <arg type="b" name="charging"/>
+      <arg type="s" name="address"/>
+      <arg type="s" name="name"/>
+    </signal>
+    <signal name="Mislocated"/>
+    <signal name="BatteryChanged">
+      <arg type="i" name="battery"/>
+      <arg type="s" name="source"/>
+      <arg type="b" name="charging"/>
+    </signal>
+    <signal name="ConnectionChanged">
+      <arg type="b" name="connected"/>
+      <arg type="s" name="name"/>
+      <arg type="s" name="address"/>
+    </signal>
+    <signal name="ButtonEvent">
+      <arg type="s" name="button"/>
+      <arg type="s" name="action"/>
+      <arg type="s" name="binding"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+def parse_mac_hex(raw: str) -> str:
+    """Convert 12-hex sysfs pen_address into colon-separated uppercase MAC, or ''."""
+    cleaned = raw.strip().upper()
+    if re.fullmatch(r"[0-9A-F]{12}", cleaned) and int(cleaned, 16) != 0:
+        return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
+    return ""
+
+
+def mac_matches_pen_oui(addr: str) -> bool:
+    """Check if a Bluetooth MAC belongs to known OnePlus/OPPO pen OUIs."""
+    cleaned = re.sub(r"[:-]", "", str(addr).strip()).upper()
+    if len(cleaned) < 6:
+        return False
+    for oui in PEN_OUIS:
+        if cleaned.startswith(oui.replace(":", "").upper()):
+            return True
+    return False
+
+
+def is_in_progress_error(exc: Exception) -> bool:
+    """Return True if a BlueZ D-Bus error indicates an operation is already InProgress."""
+    return "InProgress" in str(exc)
+
+
+def parse_gatt_battery_bytes(raw: Any) -> int:
+    """Extract battery percentage [0..100] from GATT Battery Level characteristic value."""
+    if raw is None:
+        return -1
+    if isinstance(raw, (bytes, bytearray)):
+        b = raw
+    else:
+        try:
+            b = bytes(int(x) & 0xFF for x in raw)
+        except (TypeError, ValueError):
+            return -1
+    if not b:
+        return -1
+    val = int(b[0])
+    return val if 0 <= val <= 100 else -1
+
+
+def parse_key_combo(combo: str) -> list[int] | None:
+    """Parse a '+'-separated key combo string into sorted Linux EV_KEY codes."""
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods: list[int] = []
+    keys: list[int] = []
+    seen: set[int] = set()
+    for part in parts:
+        code = KEYMAP.get(part)
+        if code is None:
+            return None
+        if code in seen:
+            continue
+        seen.add(code)
+        if code in MODIFIER_CODES:
+            mods.append(code)
+        else:
+            keys.append(code)
+    ordered = mods + keys
+    return ordered if ordered else None
+
+
+def normalize_button_action(value: str) -> tuple[bool, str, str]:
+    """Validate and normalize a stylus button binding specification."""
+    v = str(value).strip()
+    if not v:
+        return False, "", "empty button_action"
+    low = v.lower()
+    if low in BUTTON_PRESETS:
+        return True, BUTTON_PRESETS[low], "ok"
+    if low.startswith("key:"):
+        raw_combo = v[4:].strip()
+        codes = parse_key_combo(raw_combo)
+        if not codes:
+            return False, "", f"invalid key combo in {value!r}"
+        norm_combo = "+".join(p.strip().lower() for p in raw_combo.split("+") if p.strip())
+        return True, f"key:{norm_combo}", "ok"
+    if low.startswith("cmd:"):
+        cmd = v[4:].strip()
+        if not cmd:
+            return False, "", "empty command after cmd:"
+        if len(cmd) > 512 or "\n" in cmd or "\r" in cmd:
+            return False, "", "cmd too long or contains newline"
+        return True, f"cmd:{cmd}", "ok"
+    return (
+        False,
+        "",
+        f"invalid button_action {value!r}, expected preset, 'key:<combo>', 'cmd:<command>', 'disabled', or 'passthrough'",
+    )
+
+
+def is_stylus_hid_device(sys_event_dir: Path) -> bool:
+    """Return True if a sysfs /sys/class/input/eventN dir is a Bluetooth stylus HID node."""
+    name = read_sysfs_text(sys_event_dir / "device/name")
+    bustype = read_sysfs_text(sys_event_dir / "device/id/bustype").lower()
+    if not name or name == VIRTUAL_KBD_NAME:
+        return False
+    if bustype not in ("0005", "5"):
+        return False
+    low = name.lower()
+    return any(low.startswith(prefix) for prefix in STYLUS_HID_PREFIXES)
+
+
+class VirtualKeyboard:
+    """Lightweight /dev/uinput virtual keyboard for dispatching custom stylus key combos."""
+
+    def __init__(self, uinput_path: Path = UINPUT_PATH):
+        self.fd = -1
+        self._release_timer_id = 0
+        try:
+            self.fd = os.open(str(uinput_path), os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+            for code in sorted(set(KEYMAP.values())):
+                fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
+            setup = UINPUT_SETUP_STRUCT.pack(
+                0x06,  # BUS_VIRTUAL
+                0x22D9,
+                0x2413,
+                1,
+                VIRTUAL_KBD_NAME.encode("utf-8")[:79].ljust(80, b"\x00"),
+                0,
+            )
+            fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(self.fd, UI_DEV_CREATE)
+            log.info("created uinput virtual keyboard %s", VIRTUAL_KBD_NAME)
+        except OSError as exc:
+            log.warning("uinput virtual keyboard unavailable (%s): %s", uinput_path, exc)
+            self.close()
+
+    def _write_events(self, pairs: list[tuple[int, int, int]]) -> bool:
+        if self.fd < 0:
+            return False
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        buf = bytearray()
+        for ev_type, code, val in pairs:
+            buf.extend(INPUT_EVENT_STRUCT.pack(sec, usec, ev_type, code, val))
+        buf.extend(INPUT_EVENT_STRUCT.pack(sec, usec, EV_SYN, SYN_REPORT, 0))
+        try:
+            os.write(self.fd, buf)
+            return True
+        except OSError as exc:
+            log.warning("uinput write failed: %s", exc)
+            return False
+
+    def emit_combo(self, codes: list[int], use_glib_timer: bool = True) -> bool:
+        """Emit key press for all codes, followed by key release after 20 ms."""
+        if self.fd < 0 or not codes:
+            return False
+        press = [(EV_KEY, c, 1) for c in codes]
+        release = [(EV_KEY, c, 0) for c in reversed(codes)]
+        if not self._write_events(press):
+            return False
+        if use_glib_timer:
+            def _release() -> bool:
+                self._release_timer_id = 0
+                self._write_events(release)
+                return GLib.SOURCE_REMOVE
+
+            if self._release_timer_id:
+                GLib.source_remove(self._release_timer_id)
+            self._release_timer_id = GLib.timeout_add(20, _release)
+            return True
+        time.sleep(0.02)
+        return self._write_events(release)
+
+    def close(self) -> None:
+        if self._release_timer_id:
+            GLib.source_remove(self._release_timer_id)
+            self._release_timer_id = 0
+        if self.fd >= 0:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+def parse_bool_str(val: Any) -> bool | None:
+    """Parse boolean config string safely."""
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def normalize_config_update(key: str, value: str) -> tuple[bool, Any, str]:
+    """Validate and normalize a configuration key/value update."""
+    k = key.strip()
+    v = str(value).strip()
+    if k == "pen_scan":
+        b = parse_bool_str(v)
+        if b is None:
+            return False, None, f"invalid boolean for pen_scan: {value!r}"
+        return True, b, "ok"
+    if k == "pen_mode":
+        mode = v.lower()
+        if mode not in VALID_PEN_MODES:
+            return False, None, f"invalid pen_mode {value!r}, expected one of {VALID_PEN_MODES}"
+        return True, mode, "ok"
+    if k == "palm_reject":
+        low = v.lower()
+        if low in ("smart", "0", "false", "auto"):
+            return True, "smart", "ok"
+        if low in ("strict", "1", "true"):
+            return True, "strict", "ok"
+        return False, None, f"invalid palm_reject {value!r}, expected 'smart' or 'strict'"
+    if k in ("pen_jitter_level", "touch_sensitive_level", "touch_smooth_level"):
+        if v.lower() in ("default", "auto"):
+            return True, -1, "ok"
+        try:
+            num = int(v, 0)
+        except ValueError:
+            return False, None, f"invalid integer for {k}: {value!r}"
+        if num < -1 or num > 255:
+            return False, None, f"{k} out of range [-1, 255]: {num}"
+        return True, num, "ok"
+    if k == "button_action":
+        return normalize_button_action(v)
+    return False, None, f"unknown config key: {key!r}"
+
+
+def is_charging_state(docked: bool, docked_battery: int, tx_current_ma: int) -> bool:
+    """Determine whether the docked stylus is actively charging."""
+    if not docked:
+        return False
+    if 0 <= docked_battery < 100:
+        return True
+    if docked_battery >= 100:
+        return False
+    return tx_current_ma != 0
+
+
+def choose_effective_battery(
+    docked: bool,
+    bt_connected: bool,
+    bt_battery: int,
+    docked_battery: int,
+    digitizer_battery: int,
+) -> tuple[int, str]:
+    """Pick the most authoritative battery percentage and its source name."""
+    if bt_connected and 0 <= bt_battery <= 100:
+        return bt_battery, "bluetooth"
+    if docked and 0 <= docked_battery <= 100:
+        return docked_battery, "coil"
+    if 0 <= digitizer_battery <= 100:
+        return digitizer_battery, "digitizer"
+    if 0 <= bt_battery <= 100:
+        return bt_battery, "bluetooth_cached"
+    return -1, "none"
+
+
+def read_sysfs_text(path: Path) -> str:
+    """Read a sysfs file, returning '' on error."""
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def read_sysfs_int(path: Path, default: int = -1) -> int:
+    """Read an integer from sysfs, returning default on failure."""
+    raw = read_sysfs_text(path)
+    if not raw:
+        return default
+    try:
+        return int(raw, 0)
+    except ValueError:
+        return default
+
+
+def write_sysfs_text(path: Path, value: str) -> tuple[bool, str]:
+    """Write a value to a sysfs attribute cleanly."""
+    try:
+        path.write_text(f"{value}\n")
+        return True, "ok"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def find_driver_device(driver_dir: Path, marker_attr: str) -> Path | None:
+    """Find the first device directory bound to driver_dir carrying marker_attr."""
+    if not driver_dir.exists():
+        return None
+    for entry in sorted(driver_dir.iterdir()):
+        if (entry / marker_attr).exists():
+            return entry
+    return None
+
+
+class StylusDaemon:
+    """Manage CPS8601 dock coil, BlueZ stylus pairing, and NT36536 pen config."""
+
+    def __init__(
+        self,
+        bus: Gio.DBusConnection | None,
+        state_dir: Path = DEFAULT_STATE_DIR,
+        cps_dir: Path = CPS_DRIVER_DIR,
+        nvt_dir: Path = NVT_DRIVER_DIR,
+    ):
+        self.bus = bus
+        self.state_dir = state_dir
+        self.cps_dir = cps_dir
+        self.nvt_dir = nvt_dir
+        self.config_path = state_dir / "config.json"
+        self.state_path = state_dir / "state.json"
+
+        self.config: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self.last_pen_address: str = ""
+        self.last_pen_name: str = ""
+        self._load_persistent()
+
+        # Coil state
+        self.docked = False
+        self.dock_address = ""
+        self.docked_battery = -1
+        self.tx_voltage_mv = -1
+        self.tx_current_ma = -1
+        self.charger_fw = ""
+        self.fsk_sent_this_dock = False
+        self.fsk_timer_id = 0
+        self.fsk_retry_timer_id = 0
+
+        # Digitizer state
+        self.digitizer_battery = -1
+
+        # BlueZ state
+        self.bluez_owner = ""
+        self.bt_address = self.last_pen_address
+        self.bt_name = self.last_pen_name
+        self.bt_paired = False
+        self.bt_connected = False
+        self.bt_rssi: int | None = None
+        self.bt_device_path = ""
+        self.bt_battery = -1
+        self.gatt_battery = -1
+        self.gatt_notifying: set[str] = set()
+        self.discovery_adapter = ""
+        self.pending_call: Gio.Cancellable | None = None
+        self.pairing_path = ""
+        self.pair_deadline_id = 0
+        self.pair_exhausted = False
+        self.manual_pair_active = False
+        self.refresh_idle_id = 0
+        self.poll_timer_id = 0
+
+        # Effective battery tracking for signal deduplication
+        self.eff_battery = -1
+        self.eff_source = "none"
+        self.eff_charging = False
+
+        self.udev_ctx = None
+        self.udev_mon = None
+        self.reg_id = 0
+
+        # BLE HID button interception & virtual key state
+        self.vkey: VirtualKeyboard | None = None
+        self.hid_path = ""
+        self.hid_fd = -1
+        self.hid_watch_id = 0
+        self.hid_grabbed = False
+        self.button_count = 0
+        self.last_button_ts = 0.0
+
+    def _load_persistent(self) -> None:
+        if self.config_path.exists():
+            try:
+                data = json.loads(self.config_path.read_text())
+                if isinstance(data, dict):
+                    for k in DEFAULT_CONFIG:
+                        if k in data:
+                            ok, norm, _ = normalize_config_update(k, str(data[k]))
+                            if ok:
+                                self.config[k] = norm
+            except (OSError, json.JSONDecodeError):
+                pass
+        if self.state_path.exists():
+            try:
+                data = json.loads(self.state_path.read_text())
+                if isinstance(data, dict):
+                    addr = data.get("last_pen_address", "")
+                    if re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", str(addr)):
+                        self.last_pen_address = str(addr)
+                    name = data.get("last_pen_name", "")
+                    if isinstance(name, str):
+                        self.last_pen_name = name
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def _save_config(self) -> None:
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(json.dumps(self.config, indent=2) + "\n")
+        except OSError:
+            pass
+
+    def _save_state(self) -> None:
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "last_pen_address": self.last_pen_address,
+                "last_pen_name": self.last_pen_name,
+            }
+            self.state_path.write_text(json.dumps(payload, indent=2) + "\n")
+        except OSError:
+            pass
+
+    def start(self) -> None:
+        assert self.bus is not None
+        node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        self.reg_id = self.bus.register_object(
+            OBJ_PATH,
+            node.interfaces[0],
+            self._handle_method_call,
+            None,
+            None,
+        )
+
+        self.udev_ctx = pyudev.Context()
+        self.udev_mon = pyudev.Monitor.from_netlink(self.udev_ctx)
+        self.udev_mon.filter_by("i2c")
+        self.udev_mon.filter_by("input")
+        self.udev_mon.start()
+        if GLibUnix is not None and hasattr(GLibUnix, "fd_add_full"):
+            GLibUnix.fd_add_full(
+                GLib.PRIORITY_DEFAULT,
+                self.udev_mon.fileno(),
+                GLib.IOCondition.IN,
+                self._on_udev_event,
+            )
+        else:
+            GLib.unix_fd_add_full(
+                GLib.PRIORITY_DEFAULT,
+                self.udev_mon.fileno(),
+                GLib.IOCondition.IN,
+                self._on_udev_event,
+            )
+
+        self.vkey = VirtualKeyboard()
+        self._scan_pen_hid_devices()
+
+        for iface, member in [(DBUS_OM, "InterfacesAdded"), (DBUS_PROPS, "PropertiesChanged"), (DBUS_OM, "InterfacesRemoved")]:
+            self.bus.signal_subscribe(
+                BLUEZ,
+                iface,
+                member,
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_bluez_signal,
+            )
+        Gio.bus_watch_name_on_connection(
+            self.bus,
+            BLUEZ,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_bluez_appeared,
+            self._on_bluez_vanished,
+        )
+
+        self.apply_all_nvt_config()
+        self.sync_from_sysfs(emit_initial=False)
+        if self.docked:
+            log.info("pen already docked at startup (addr=%s), scheduling FSK wake and scan", self.dock_address or "pending")
+            self.pair_exhausted = False
+            self.fsk_sent_this_dock = False
+            self._schedule_fsk_wake()
+            self._queue_bt_refresh()
+        self.poll_timer_id = GLib.timeout_add_seconds(5, self._on_periodic_poll)
+
+    def _emit_signal(self, name: str, variant: GLib.Variant | None) -> None:
+        if not self.bus:
+            return
+        try:
+            self.bus.emit_signal(None, OBJ_PATH, IFACE_NAME, name, variant)
+        except GLib.Error:
+            pass
+
+    def _on_periodic_poll(self) -> bool:
+        self.sync_from_sysfs(emit_initial=True)
+        return GLib.SOURCE_CONTINUE
+
+    def _on_udev_event(self, _fd: int, _cond: GLib.IOCondition) -> bool:
+        assert self.udev_mon is not None
+        saw_mislocated = False
+        saw_input = False
+        while True:
+            dev = self.udev_mon.poll(timeout=0)
+            if dev is None:
+                break
+            if dev.subsystem == "input":
+                saw_input = True
+            elif dev.get("PEN_EVENT") == "mislocated":
+                saw_mislocated = True
+        if saw_mislocated:
+            self._emit_signal("Mislocated", None)
+        if saw_input:
+            self._scan_pen_hid_devices()
+        self.sync_from_sysfs(emit_initial=True)
+        return GLib.SOURCE_CONTINUE
+
+    # --- BLE HID button interception ---
+
+    def _scan_pen_hid_devices(self) -> None:
+        if not SYS_INPUT_DIR.exists():
+            return
+        found_node = ""
+        for entry in sorted(SYS_INPUT_DIR.iterdir()):
+            if not entry.name.startswith("event"):
+                continue
+            if is_stylus_hid_device(entry):
+                cand = f"/dev/input/{entry.name}"
+                if Path(cand).exists():
+                    found_node = cand
+                    break
+        if found_node and found_node != self.hid_path:
+            self._attach_pen_hid(found_node)
+        elif not found_node and self.hid_path:
+            log.info("stylus HID device removed (%s)", self.hid_path)
+            self._detach_pen_hid()
+
+    def _apply_hid_grab(self) -> None:
+        if self.hid_fd < 0:
+            self.hid_grabbed = False
+            return
+        want_grab = self.config.get("button_action", "key:e") != "passthrough"
+        try:
+            fcntl.ioctl(self.hid_fd, EVIOCGRAB, 1 if want_grab else 0)
+            self.hid_grabbed = want_grab
+            log.info("stylus HID %s EVIOCGRAB=%d", self.hid_path, 1 if want_grab else 0)
+        except OSError as exc:
+            self.hid_grabbed = False
+            log.warning("EVIOCGRAB(%s) on %s failed: %s", want_grab, self.hid_path, exc)
+
+    def _attach_pen_hid(self, dev_node: str) -> None:
+        self._detach_pen_hid()
+        try:
+            fd = os.open(dev_node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            log.warning("failed to open stylus HID %s: %s", dev_node, exc)
+            return
+        self.hid_fd = fd
+        self.hid_path = dev_node
+        self._apply_hid_grab()
+        cond = GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR
+        if GLibUnix is not None and hasattr(GLibUnix, "fd_add_full"):
+            self.hid_watch_id = GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, cond, self._on_hid_readable)
+        else:
+            self.hid_watch_id = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, fd, cond, self._on_hid_readable)
+        log.info("attached to stylus HID %s (grabbed=%s)", dev_node, self.hid_grabbed)
+
+    def _detach_pen_hid(self) -> None:
+        if self.hid_watch_id:
+            GLib.source_remove(self.hid_watch_id)
+            self.hid_watch_id = 0
+        if self.hid_fd >= 0:
+            if self.hid_grabbed:
+                try:
+                    fcntl.ioctl(self.hid_fd, EVIOCGRAB, 0)
+                except OSError:
+                    pass
+            try:
+                os.close(self.hid_fd)
+            except OSError:
+                pass
+            self.hid_fd = -1
+        self.hid_grabbed = False
+        self.hid_path = ""
+
+    def _on_hid_readable(self, fd: int, cond: GLib.IOCondition) -> bool:
+        if cond & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            log.info("stylus HID %s hung up", self.hid_path)
+            self._detach_pen_hid()
+            return GLib.SOURCE_REMOVE
+        size = INPUT_EVENT_STRUCT.size
+        while True:
+            try:
+                data = os.read(fd, size * 16)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                log.info("stylus HID %s read closed: %s", self.hid_path, exc)
+                self._detach_pen_hid()
+                return GLib.SOURCE_REMOVE
+            if not data:
+                self._detach_pen_hid()
+                return GLib.SOURCE_REMOVE
+            for off in range(0, len(data) - (len(data) % size), size):
+                _sec, _usec, ev_type, code, val = INPUT_EVENT_STRUCT.unpack_from(data, off)
+                if ev_type == EV_KEY and code == KEY_F21 and val == 1:
+                    now = time.monotonic()
+                    if now - self.last_button_ts >= 0.08:
+                        self._dispatch_button_event("side_button", "tap")
+        return GLib.SOURCE_CONTINUE
+
+    def _dispatch_button_event(self, button: str, action: str) -> None:
+        self.button_count += 1
+        self.last_button_ts = time.monotonic()
+        binding = str(self.config.get("button_action", "key:e"))
+        log.info("stylus button %s/%s -> %s", button, action, binding)
+        self._emit_signal("ButtonEvent", GLib.Variant("(sss)", (button, action, binding)))
+        if binding.startswith("key:") and self.vkey is not None:
+            codes = parse_key_combo(binding[4:])
+            if codes:
+                self.vkey.emit_combo(codes, use_glib_timer=True)
+
+    def apply_all_nvt_config(self) -> list[str]:
+        """Push persisted NT36536 parameters to sysfs if present."""
+        errors: list[str] = []
+        nvt_dev = find_driver_device(self.nvt_dir, "pen_scan")
+        if not nvt_dev:
+            return errors
+        mappings = [
+            ("pen_mode", str(self.config["pen_mode"])),
+            ("pen_scan", "1" if self.config["pen_scan"] else "0"),
+            ("pen_palm_reject", "1" if self.config["palm_reject"] == "strict" else "0"),
+            ("pen_jitter_level", str(self.config["pen_jitter_level"])),
+            ("touch_sensitive_level", str(self.config["touch_sensitive_level"])),
+            ("touch_smooth_level", str(self.config["touch_smooth_level"])),
+        ]
+        for attr, val in mappings:
+            path = nvt_dev / attr
+            if path.exists():
+                ok, err = write_sysfs_text(path, val)
+                if not ok:
+                    errors.append(f"{attr}: {err}")
+        return errors
+
+    def sync_from_sysfs(self, emit_initial: bool = True) -> None:
+        """Read current hardware sysfs state and emit change signals."""
+        cps_dev = find_driver_device(self.cps_dir, "present")
+        new_docked = False
+        new_addr = ""
+        new_dock_bat = -1
+        new_tx_mv = -1
+        new_tx_ma = -1
+        new_fw = ""
+        if cps_dev:
+            new_docked = read_sysfs_int(cps_dev / "present", 0) == 1
+            new_addr = parse_mac_hex(read_sysfs_text(cps_dev / "pen_address"))
+            new_dock_bat = read_sysfs_int(cps_dev / "pen_soc", -1)
+            new_fw = read_sysfs_text(cps_dev / "fw_version")
+            if new_docked:
+                new_tx_mv = read_sysfs_int(cps_dev / "tx_voltage", -1)
+                new_tx_ma = read_sysfs_int(cps_dev / "tx_current", -1)
+
+        nvt_dev = find_driver_device(self.nvt_dir, "pen_scan")
+        if nvt_dev and (nvt_dev / "pen_battery").exists():
+            self.digitizer_battery = read_sysfs_int(nvt_dev / "pen_battery", -1)
+
+        prev_docked = self.docked
+        prev_addr = self.dock_address
+        self.docked = new_docked
+        self.dock_address = new_addr
+        self.docked_battery = new_dock_bat if new_docked else -1
+        self.tx_voltage_mv = new_tx_mv
+        self.tx_current_ma = new_tx_ma
+        self.charger_fw = new_fw
+
+        if new_addr and new_addr != self.last_pen_address:
+            self.last_pen_address = new_addr
+            self.bt_address = new_addr
+            self._save_state()
+
+        if new_docked and not prev_docked:
+            log.info("pen docked (addr=%s), starting immediate BLE scan and FSK wake timers", new_addr or "pending")
+            self.fsk_sent_this_dock = False
+            self.pair_exhausted = False
+            self._queue_bt_refresh()
+            self._schedule_fsk_wake()
+        elif not new_docked and prev_docked:
+            log.info("pen detached from dock")
+            self._cancel_fsk_timer()
+            if not self.manual_pair_active:
+                self._cancel_bt_work()
+            self.fsk_sent_this_dock = False
+
+        if new_addr != prev_addr:
+            if new_addr:
+                log.info("coil reported pen_address=%s", new_addr)
+            self.pair_exhausted = False
+            self._queue_bt_refresh()
+        elif new_docked and not prev_docked:
+            self._queue_bt_refresh()
+
+        self._recompute_battery_and_notify(emit_initial=emit_initial)
+
+        if emit_initial and (new_docked != prev_docked):
+            charging = is_charging_state(self.docked, self.docked_battery, self.tx_current_ma)
+            self._emit_signal(
+                "DockedChanged",
+                GLib.Variant(
+                    "(bibss)",
+                    (
+                        self.docked,
+                        self.eff_battery,
+                        charging,
+                        self.dock_address or self.last_pen_address,
+                        self.bt_name or "一加智能手写笔",
+                    ),
+                ),
+            )
+
+    def _recompute_battery_and_notify(self, emit_initial: bool) -> None:
+        charging = is_charging_state(self.docked, self.docked_battery, self.tx_current_ma)
+        bat, src = choose_effective_battery(
+            self.docked,
+            self.bt_connected,
+            self.bt_battery,
+            self.docked_battery,
+            self.digitizer_battery,
+        )
+        changed = (bat != self.eff_battery) or (src != self.eff_source) or (charging != self.eff_charging)
+        self.eff_battery = bat
+        self.eff_source = src
+        self.eff_charging = charging
+        if emit_initial and changed and (bat >= 0 or charging):
+            self._emit_signal("BatteryChanged", GLib.Variant("(isb)", (bat, src, charging)))
+
+    def _schedule_fsk_wake(self) -> None:
+        self._cancel_fsk_timer()
+        self.fsk_timer_id = GLib.timeout_add(3500, self._on_fsk_wake_timer)
+        self.fsk_retry_timer_id = GLib.timeout_add(10000, self._on_fsk_retry_timer)
+
+    def _cancel_fsk_timer(self) -> None:
+        if self.fsk_timer_id:
+            GLib.source_remove(self.fsk_timer_id)
+            self.fsk_timer_id = 0
+        if self.fsk_retry_timer_id:
+            GLib.source_remove(self.fsk_retry_timer_id)
+            self.fsk_retry_timer_id = 0
+
+    def _on_fsk_wake_timer(self) -> bool:
+        self.fsk_timer_id = 0
+        if self.docked and not self.bt_connected and not self.pairing_path and not self.fsk_sent_this_dock:
+            self.send_fsk_wake()
+        return GLib.SOURCE_REMOVE
+
+    def _on_fsk_retry_timer(self) -> bool:
+        self.fsk_retry_timer_id = 0
+        if self.docked and not self.bt_connected and not self.bt_device_path:
+            log.info("pen still not seen in BlueZ after 10s, sending secondary FSK wake")
+            self.send_fsk_wake()
+            self.pair_exhausted = False
+            self._queue_bt_refresh()
+        return GLib.SOURCE_REMOVE
+
+    def send_fsk_wake(self) -> tuple[bool, str]:
+        cps_dev = find_driver_device(self.cps_dir, "fsk")
+        if not cps_dev:
+            log.warning("send_fsk_wake: cps8601 driver not loaded")
+            return False, "cps8601 driver not loaded"
+        ok, err = write_sysfs_text(cps_dev / "fsk", "1")
+        if ok:
+            self.fsk_sent_this_dock = True
+            log.info("sent FSK wake packet to %s", cps_dev)
+            return True, "sent FSK wake packet"
+        log.warning("send_fsk_wake failed: %s", err)
+        return False, f"fsk write failed: {err}"
+
+    # --- BlueZ management ---
+
+    def _on_bluez_appeared(self, _bus: Gio.DBusConnection, _name: str, owner: str) -> None:
+        self.bluez_owner = owner
+        self.pair_exhausted = False
+        self._queue_bt_refresh()
+
+    def _on_bluez_vanished(self, _bus: Gio.DBusConnection, _name: str) -> None:
+        self.bluez_owner = ""
+        self.discovery_adapter = ""
+        self._cancel_bt_work()
+        self._update_bt_status(False, False, self.bt_name, -1)
+
+    def _on_bluez_signal(self, _conn, _sender, path, iface, member, params) -> None:
+        if iface == DBUS_PROPS and member == "PropertiesChanged":
+            try:
+                prop_iface, changed, _inv = params.unpack()
+                if prop_iface == BLUEZ_GATT_CHR and "Value" in changed and path in self.gatt_notifying:
+                    val = parse_gatt_battery_bytes(changed["Value"])
+                    if val >= 0:
+                        log.info("GATT battery notify from %s: %d%%", path, val)
+                        self.gatt_battery = val
+                        self._recompute_battery_and_notify(emit_initial=True)
+                        return
+            except Exception:
+                pass
+        self._queue_bt_refresh()
+
+    def _queue_bt_refresh(self) -> None:
+        if not self.refresh_idle_id:
+            self.refresh_idle_id = GLib.idle_add(self._refresh_bt)
+
+    def _stop_discovery(self) -> None:
+        if self.discovery_adapter and self.bluez_owner and self.bus:
+            self.bus.call(
+                self.bluez_owner,
+                self.discovery_adapter,
+                BLUEZ_ADAPTER,
+                "StopDiscovery",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+                None,
+            )
+        self.discovery_adapter = ""
+
+    def _cancel_bt_work(self) -> None:
+        if self.pairing_path and self.bluez_owner and self.bus:
+            self.bus.call(
+                self.bluez_owner,
+                self.pairing_path,
+                BLUEZ_DEVICE,
+                "CancelPairing",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+                None,
+            )
+        self.pairing_path = ""
+        if self.pending_call:
+            self.pending_call.cancel()
+            self.pending_call = None
+        if self.pair_deadline_id:
+            GLib.source_remove(self.pair_deadline_id)
+            self.pair_deadline_id = 0
+        self._stop_discovery()
+
+    def _on_pair_deadline(self) -> bool:
+        self.pair_deadline_id = 0
+        self.pair_exhausted = True
+        self.manual_pair_active = False
+        log.warning("Bluetooth pairing/discovery window expired (45s)")
+        self._cancel_bt_work()
+        return GLib.SOURCE_REMOVE
+
+    def _bt_action(self, path: str, iface: str, method: str, args: GLib.Variant | None = None) -> None:
+        assert self.bus is not None
+        cancellable = Gio.Cancellable()
+        self.pending_call = cancellable
+        self.pairing_path = path if method == "Pair" else ""
+        log.info("BlueZ action: %s.%s on %s", iface, method, path)
+
+        def completed(bus: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+            try:
+                bus.call_finish(res)
+            except GLib.Error as exc:
+                if self.pending_call == cancellable:
+                    self.pending_call = None
+                    self.pairing_path = ""
+                    if method == "StartDiscovery" and is_in_progress_error(exc):
+                        log.info("StartDiscovery already InProgress on %s; keeping listener active", path)
+                        return
+                    log.warning("BlueZ action %s.%s on %s failed: %s", iface, method, path, exc)
+                    self.pair_exhausted = True
+                    self.manual_pair_active = False
+                    self._cancel_bt_work()
+                return
+            if self.pending_call == cancellable:
+                log.info("BlueZ action %s.%s on %s succeeded", iface, method, path)
+                self.pairing_path = ""
+                self.pending_call = None
+                self._queue_bt_refresh()
+
+        self.bus.call(
+            self.bluez_owner,
+            path,
+            iface,
+            method,
+            args,
+            None,
+            Gio.DBusCallFlags.NONE,
+            25000,
+            cancellable,
+            completed,
+        )
+
+    def _update_bt_status(self, paired: bool, connected: bool, name: str, battery: int) -> None:
+        prev_conn = self.bt_connected
+        self.bt_paired = paired
+        self.bt_connected = connected
+        if name:
+            if name != self.last_pen_name:
+                self.last_pen_name = name
+                self._save_state()
+            self.bt_name = name
+        self.bt_battery = battery
+        self._recompute_battery_and_notify(emit_initial=True)
+        if connected != prev_conn:
+            self._emit_signal(
+                "ConnectionChanged",
+                GLib.Variant("(bss)", (connected, self.bt_name or "一加智能手写笔", self.bt_address)),
+            )
+
+    def _sync_gatt_battery(self, dev_path: str, objects: dict[str, Any]) -> None:
+        if not self.bus or not self.bluez_owner:
+            return
+        prefix = dev_path + "/"
+        svc_uuids: dict[str, str] = {}
+        for p, obj in objects.items():
+            if p.startswith(prefix) and BLUEZ_GATT_SVC in obj:
+                svc_uuids[p] = str(obj[BLUEZ_GATT_SVC].get("UUID", "")).lower()
+        for p, obj in objects.items():
+            if not p.startswith(prefix) or BLUEZ_GATT_CHR not in obj:
+                continue
+            chr_props = obj[BLUEZ_GATT_CHR]
+            uuid = str(chr_props.get("UUID", "")).lower()
+            svc_path = str(chr_props.get("Service", ""))
+            if uuid != BATTERY_CHR_UUID and svc_uuids.get(svc_path) != BATTERY_SVC_UUID:
+                continue
+            if "Value" in chr_props:
+                v = parse_gatt_battery_bytes(chr_props["Value"])
+                if v >= 0:
+                    self.gatt_battery = v
+            if self.gatt_battery < 0:
+                try:
+                    raw, = self.bus.call_sync(
+                        self.bluez_owner,
+                        p,
+                        BLUEZ_GATT_CHR,
+                        "ReadValue",
+                        GLib.Variant("(a{sv})", ({},)),
+                        GLib.VariantType("(ay)"),
+                        Gio.DBusCallFlags.NONE,
+                        3000,
+                        None,
+                    ).unpack()
+                    v = parse_gatt_battery_bytes(raw)
+                    if v >= 0:
+                        log.info("GATT battery read from %s: %d%%", p, v)
+                        self.gatt_battery = v
+                except GLib.Error as exc:
+                    log.debug("GATT battery ReadValue failed on %s: %s", p, exc)
+            if p not in self.gatt_notifying and "notify" in (chr_props.get("Flags") or []):
+                self.gatt_notifying.add(p)
+                try:
+                    self.bus.call(
+                        self.bluez_owner,
+                        p,
+                        BLUEZ_GATT_CHR,
+                        "StartNotify",
+                        None,
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        3000,
+                        None,
+                        None,
+                    )
+                except Exception:
+                    pass
+
+    def _refresh_bt(self) -> bool:
+        self.refresh_idle_id = 0
+        if not self.bluez_owner or not self.bus:
+            return False
+
+        target_addr = self.dock_address or self.last_pen_address
+        if target_addr:
+            self.bt_address = target_addr
+
+        try:
+            objects, = self.bus.call_sync(
+                self.bluez_owner,
+                "/",
+                DBUS_OM,
+                "GetManagedObjects",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            ).unpack()
+        except GLib.Error as exc:
+            log.warning("BlueZ GetManagedObjects failed: %s", exc)
+            return False
+
+        adapter = next(
+            (p for p, obj in objects.items() if obj.get(BLUEZ_ADAPTER, {}).get("Powered")),
+            None,
+        )
+
+        found_path = None
+        found_dev: dict[str, Any] = {}
+        found_bat = -1
+        allow_oui_fallback = self.docked or self.manual_pair_active
+
+        for path, obj in objects.items():
+            dev = obj.get(BLUEZ_DEVICE, {})
+            addr = str(dev.get("Address", ""))
+            if target_addr and addr == target_addr:
+                found_path = path
+                found_dev = dev
+                bat_iface = obj.get(BLUEZ_BATTERY, {})
+                if "Percentage" in bat_iface:
+                    found_bat = int(bat_iface["Percentage"])
+                break
+
+        if not found_path:
+            for path, obj in objects.items():
+                dev = obj.get(BLUEZ_DEVICE, {})
+                addr = str(dev.get("Address", ""))
+                if mac_matches_pen_oui(addr) and (allow_oui_fallback or dev.get("Paired")):
+                    found_path = path
+                    found_dev = dev
+                    bat_iface = obj.get(BLUEZ_BATTERY, {})
+                    if "Percentage" in bat_iface:
+                        found_bat = int(bat_iface["Percentage"])
+                    log.info("matched BlueZ pen by OUI fallback: %s (%s)", addr, path)
+                    break
+
+        if found_path:
+            self.bt_device_path = found_path
+            rssi_val = found_dev.get("RSSI")
+            self.bt_rssi = int(rssi_val) if isinstance(rssi_val, int) else None
+            found_addr = str(found_dev.get("Address", ""))
+            if found_addr and not self.last_pen_address:
+                self.last_pen_address = found_addr
+                self.bt_address = found_addr
+                self._save_state()
+            is_conn = bool(found_dev.get("Connected", False))
+            if is_conn and found_bat < 0:
+                self._sync_gatt_battery(found_path, objects)
+            elif not is_conn:
+                self.gatt_notifying.clear()
+                self.gatt_battery = -1
+            eff_bt_bat = found_bat if 0 <= found_bat <= 100 else self.gatt_battery
+            self._update_bt_status(
+                bool(found_dev.get("Paired", False)),
+                is_conn,
+                str(found_dev.get("Alias") or found_dev.get("Name") or self.bt_name),
+                eff_bt_bat,
+            )
+        else:
+            self.bt_device_path = ""
+            self.bt_rssi = None
+            self.gatt_notifying.clear()
+            self.gatt_battery = -1
+            self._update_bt_status(False, False, self.bt_name, -1)
+
+        if not (self.docked or self.manual_pair_active) or not adapter or self.pending_call or self.pair_exhausted:
+            return False
+
+        if not self.pair_deadline_id:
+            self.pair_deadline_id = GLib.timeout_add_seconds(45, self._on_pair_deadline)
+
+        if found_path and found_dev.get("Adapter") == adapter:
+            if not found_dev.get("Paired"):
+                self._bt_action(found_path, BLUEZ_DEVICE, "Pair")
+            elif not found_dev.get("Trusted"):
+                args = GLib.Variant("(ssv)", (BLUEZ_DEVICE, "Trusted", GLib.Variant("b", True)))
+                self._bt_action(found_path, DBUS_PROPS, "Set", args)
+            elif not found_dev.get("Connected"):
+                self._bt_action(found_path, BLUEZ_DEVICE, "Connect")
+            else:
+                log.info("stylus Bluetooth paired, trusted, and connected: %s", found_dev.get("Address"))
+                self.pair_exhausted = True
+                self.manual_pair_active = False
+                self._cancel_fsk_timer()
+                self._cancel_bt_work()
+            return False
+
+        if not self.discovery_adapter:
+            self.discovery_adapter = adapter
+            try:
+                self.bus.call_sync(
+                    self.bluez_owner,
+                    adapter,
+                    BLUEZ_ADAPTER,
+                    "SetDiscoveryFilter",
+                    GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "le")},)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except GLib.Error as exc:
+                log.info("SetDiscoveryFilter(le) skipped: %s", exc)
+            self._bt_action(adapter, BLUEZ_ADAPTER, "StartDiscovery")
+        return False
+
+    # --- D-Bus methods ---
+
+    def set_config(self, key: str, value: str) -> tuple[bool, str]:
+        ok, norm, msg = normalize_config_update(key, value)
+        if not ok:
+            return False, msg
+        self.config[key] = norm
+        self._save_config()
+        if key == "button_action":
+            self._apply_hid_grab()
+            return True, f"{key}={norm}"
+        errs = self.apply_all_nvt_config()
+        if errs:
+            return False, "; ".join(errs)
+        return True, f"{key}={norm}"
+
+    def get_status_dict(self) -> dict[str, Any]:
+        nvt_dev = find_driver_device(self.nvt_dir, "pen_scan")
+        cps_dev = find_driver_device(self.cps_dir, "present")
+        return {
+            "docked": self.docked,
+            "charging": self.eff_charging,
+            "charger_present": cps_dev is not None,
+            "charger_fw": self.charger_fw,
+            "tx_voltage_mv": self.tx_voltage_mv,
+            "tx_current_ma": self.tx_current_ma,
+            "pen_address": self.dock_address or self.last_pen_address,
+            "bt_paired": self.bt_paired,
+            "bt_connected": self.bt_connected,
+            "bt_name": self.bt_name,
+            "bt_rssi": self.bt_rssi,
+            "manual_pair_active": self.manual_pair_active,
+            "battery": self.eff_battery,
+            "battery_source": self.eff_source,
+            "battery_sources": {
+                "bluetooth": self.bt_battery,
+                "coil": self.docked_battery,
+                "digitizer": self.digitizer_battery,
+            },
+            "hid_device": self.hid_path,
+            "hid_grabbed": self.hid_grabbed,
+            "button_count": self.button_count,
+            "nt36536_present": nvt_dev is not None,
+            "config": dict(self.config),
+        }
+
+    def dump_gatt_dict(self) -> dict[str, Any]:
+        """Inspect BlueZ GATT services and characteristics for the active stylus."""
+        if not self.bluez_owner or not self.bus:
+            return {"error": "bluez unavailable"}
+        try:
+            objects, = self.bus.call_sync(
+                self.bluez_owner,
+                "/",
+                DBUS_OM,
+                "GetManagedObjects",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            ).unpack()
+        except GLib.Error as exc:
+            return {"error": f"GetManagedObjects failed: {exc}"}
+
+        target_path = self.bt_device_path
+        target_dev: dict[str, Any] = {}
+        if target_path and target_path in objects and BLUEZ_DEVICE in objects[target_path]:
+            target_dev = objects[target_path][BLUEZ_DEVICE]
+        else:
+            target_addr = self.dock_address or self.last_pen_address
+            for p, obj in objects.items():
+                dev = obj.get(BLUEZ_DEVICE, {})
+                addr = str(dev.get("Address", ""))
+                if (target_addr and addr == target_addr) or mac_matches_pen_oui(addr):
+                    target_path = p
+                    target_dev = dev
+                    break
+
+        if not target_path:
+            return {"error": "stylus device not present in BlueZ"}
+
+        prefix = target_path + "/"
+        services: dict[str, dict[str, Any]] = {}
+        chars_by_svc: dict[str, list[dict[str, Any]]] = {}
+        for p, obj in sorted(objects.items()):
+            if not p.startswith(prefix):
+                continue
+            if BLUEZ_GATT_SVC in obj:
+                svc = obj[BLUEZ_GATT_SVC]
+                services[p] = {
+                    "path": p,
+                    "uuid": str(svc.get("UUID", "")),
+                    "primary": bool(svc.get("Primary", True)),
+                    "characteristics": [],
+                }
+            elif BLUEZ_GATT_CHR in obj:
+                chr_p = obj[BLUEZ_GATT_CHR]
+                svc_p = str(chr_p.get("Service", ""))
+                flags = [str(f) for f in (chr_p.get("Flags") or [])]
+                val_hex = ""
+                if "Value" in chr_p:
+                    try:
+                        val_hex = bytes(int(x) & 0xFF for x in chr_p["Value"]).hex()
+                    except Exception:
+                        val_hex = ""
+                if not val_hex and "read" in flags and bool(target_dev.get("Connected")):
+                    try:
+                        raw, = self.bus.call_sync(
+                            self.bluez_owner,
+                            p,
+                            BLUEZ_GATT_CHR,
+                            "ReadValue",
+                            GLib.Variant("(a{sv})", ({},)),
+                            GLib.VariantType("(ay)"),
+                            Gio.DBusCallFlags.NONE,
+                            2000,
+                            None,
+                        ).unpack()
+                        val_hex = bytes(int(x) & 0xFF for x in raw).hex()
+                    except GLib.Error:
+                        val_hex = ""
+                chars_by_svc.setdefault(svc_p, []).append(
+                    {
+                        "path": p,
+                        "uuid": str(chr_p.get("UUID", "")),
+                        "flags": flags,
+                        "value_hex": val_hex,
+                    }
+                )
+
+        for svc_p, chrs in chars_by_svc.items():
+            if svc_p in services:
+                services[svc_p]["characteristics"] = chrs
+
+        return {
+            "device_path": target_path,
+            "address": str(target_dev.get("Address", "")),
+            "name": str(target_dev.get("Alias") or target_dev.get("Name") or ""),
+            "paired": bool(target_dev.get("Paired", False)),
+            "trusted": bool(target_dev.get("Trusted", False)),
+            "connected": bool(target_dev.get("Connected", False)),
+            "services_resolved": bool(target_dev.get("ServicesResolved", False)),
+            "uuids": [str(u) for u in (target_dev.get("UUIDs") or [])],
+            "services": list(services.values()),
+        }
+
+    def _start_pairing_flow(self) -> tuple[bool, str]:
+        self.manual_pair_active = True
+        self.pair_exhausted = False
+        self._cancel_bt_work()
+        wake_msg = ""
+        if self.docked:
+            ok, msg = self.send_fsk_wake()
+            wake_msg = f" ({msg})" if ok else f" (FSK warning: {msg})"
+        self._queue_bt_refresh()
+        return True, f"pairing and discovery started{wake_msg}"
+
+    def _handle_method_call(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        method: str,
+        params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        if method == "GetStatus":
+            self.sync_from_sysfs(emit_initial=False)
+            invocation.return_value(GLib.Variant("(s)", (json.dumps(self.get_status_dict()),)))
+        elif method == "SetConfig":
+            key, value = params.unpack()
+            ok, msg = self.set_config(key, value)
+            invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
+        elif method == "WakeBluetooth":
+            ok, msg = self.send_fsk_wake()
+            self.manual_pair_active = True
+            self.pair_exhausted = False
+            self._queue_bt_refresh()
+            invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
+        elif method in ("Reconnect", "StartPairing"):
+            ok, msg = self._start_pairing_flow()
+            invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
+        elif method == "DumpGatt":
+            invocation.return_value(GLib.Variant("(s)", (json.dumps(self.dump_gatt_dict()),)))
+        elif method == "SimulateButton":
+            self._dispatch_button_event("side_button", "simulated")
+            binding = str(self.config.get("button_action", "key:e"))
+            invocation.return_value(GLib.Variant("(bs)", (True, f"dispatched {binding}")))
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method {method}"
+            )
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    daemon = StylusDaemon(bus)
+    loop = GLib.MainLoop()
+    daemon.start()
+
+    def on_name_lost(_conn: Gio.DBusConnection, _name: str) -> None:
+        loop.quit()
+
+    owner_id = Gio.bus_own_name_on_connection(
+        bus,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.REPLACE,
+        lambda _c, _n: None,
+        on_name_lost,
+    )
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        if GLibUnix is not None and hasattr(GLibUnix, "signal_add"):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+        else:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+
+    try:
+        loop.run()
+    finally:
+        daemon._detach_pen_hid()
+        if daemon.vkey is not None:
+            daemon.vkey.close()
+        Gio.bus_unown_name(owner_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

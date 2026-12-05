@@ -1,0 +1,410 @@
+#!/usr/bin/python3
+"""CLI control tool for the OnePlus Smart Stylus (opd-stylus)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+STYLUS_BUS = "io.github.opd2413.Stylus"
+STYLUS_PATH = "/io/github/opd2413/Stylus"
+STYLUS_IFACE = "io.github.opd2413.Stylus"
+
+KWIN_BUS = "org.kde.KWin"
+KWIN_INPUT_PATH = "/org/kde/KWin/InputDevice"
+KWIN_MGR_IFACE = "org.kde.KWin.InputDeviceManager"
+KWIN_DEV_IFACE = "org.kde.KWin.InputDevice"
+DBUS_PROPS = "org.freedesktop.DBus.Properties"
+
+PRESSURE_PRESETS = {
+    "soft": "0,0;0.25,0.55;0.6,0.85;1,1;",
+    "balanced": "0,0;1,1;",
+    "firm": "0,0;0.4,0.2;0.75,0.6;1,1;",
+}
+
+
+def validate_pressure_curve(curve: str) -> str | None:
+    """Validate and normalize a KWin semicolon-delimited pressure curve string."""
+    s = curve.strip()
+    if s in PRESSURE_PRESETS:
+        return PRESSURE_PRESETS[s]
+    pts = [p for p in s.split(";") if p.strip()]
+    if len(pts) < 2:
+        return None
+    parsed: list[tuple[float, float]] = []
+    for pt in pts:
+        m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*,\s*([0-9]*\.?[0-9]+)\s*", pt)
+        if not m:
+            return None
+        x, y = float(m.group(1)), float(m.group(2))
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        parsed.append((x, y))
+    for i in range(1, len(parsed)):
+        if parsed[i][0] < parsed[i - 1][0]:
+            return None
+    return ";".join(f"{x:g},{y:g}" for x, y in parsed) + ";"
+
+
+def update_kcminputrc_pressure_curve(rc_path: Path, curve: str, dev_name: str = "NVTCapacitivePen") -> None:
+    """Persist PressureCurve for dev_name inside KDE kcminputrc cleanly."""
+    section_hdr = f"[Libinput][0][0][{dev_name}]"
+    lines = rc_path.read_text().splitlines() if rc_path.exists() else []
+    out: list[str] = []
+    in_sec = False
+    found_sec = False
+    wrote_key = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            if in_sec and not wrote_key:
+                out.append(f"PressureCurve={curve}")
+                wrote_key = True
+            in_sec = stripped == section_hdr
+            if in_sec:
+                found_sec = True
+            out.append(line)
+        elif in_sec and stripped.startswith("PressureCurve="):
+            out.append(f"PressureCurve={curve}")
+            wrote_key = True
+        else:
+            out.append(line)
+
+    if in_sec and not wrote_key:
+        out.append(f"PressureCurve={curve}")
+        wrote_key = True
+
+    if not found_sec:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(section_hdr)
+        out.append(f"PressureCurve={curve}")
+
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    rc_path.write_text("\n".join(out) + "\n")
+
+
+def find_kwin_pen_device() -> tuple[Gio.DBusConnection | None, str | None, dict[str, Any]]:
+    """Locate NVTCapacitivePen under org.kde.KWin /org/kde/KWin/InputDevice."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        names_var = bus.call_sync(
+            KWIN_BUS,
+            KWIN_INPUT_PATH,
+            DBUS_PROPS,
+            "Get",
+            GLib.Variant("(ss)", (KWIN_MGR_IFACE, "devicesSysNames")),
+            GLib.VariantType("(v)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        sys_names = names_var.unpack()[0]
+    except GLib.Error:
+        return None, None, {}
+
+    for sysname in sys_names:
+        obj_path = f"{KWIN_INPUT_PATH}/{sysname}"
+        try:
+            props_var = bus.call_sync(
+                KWIN_BUS,
+                obj_path,
+                DBUS_PROPS,
+                "GetAll",
+                GLib.Variant("(s)", (KWIN_DEV_IFACE,)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            props = props_var.unpack()[0]
+        except GLib.Error:
+            continue
+        if props.get("name") == "NVTCapacitivePen" or props.get("tabletTool"):
+            return bus, obj_path, props
+    return bus, None, {}
+
+
+def call_stylus_daemon(method: str, args: GLib.Variant | None = None, reply_type: str = "(bs)") -> Any:
+    sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    res = sys_bus.call_sync(
+        STYLUS_BUS,
+        STYLUS_PATH,
+        STYLUS_IFACE,
+        method,
+        args,
+        GLib.VariantType(reply_type),
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+    return res.unpack()
+
+
+def cmd_status(as_json: bool) -> int:
+    try:
+        raw, = call_stylus_daemon("GetStatus", None, "(s)")
+        status = json.loads(raw)
+    except Exception as exc:
+        print(f"无法连接 opd2413-stylus 系统服务: {exc}", file=sys.stderr)
+        return 1
+
+    _bus, kwin_path, kwin_props = find_kwin_pen_device()
+    kwin_info = {
+        "path": kwin_path or "",
+        "pressureCurve": kwin_props.get("pressureCurve", ""),
+        "pressureRangeMin": kwin_props.get("pressureRangeMin", 0.0),
+        "pressureRangeMax": kwin_props.get("pressureRangeMax", 1.0),
+        "deviceGroupId": kwin_props.get("deviceGroupId", ""),
+        "outputName": kwin_props.get("outputName", ""),
+    }
+    status["kwin"] = kwin_info
+
+    if as_json:
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+
+    cfg = status.get("config", {})
+    print("=== 一加智能手写笔状态 ===")
+    print(f"无线充电芯片 (CPS8601): {'已加载' if status.get('charger_present') else '未检测到'} (FW: {status.get('charger_fw') or 'N/A'})")
+    docked = status.get("docked")
+    charging = status.get("charging")
+    dock_str = "已吸附" if docked else "未吸附"
+    if docked:
+        dock_str += "（充电中）" if charging else "（已满/待机）"
+    print(f"磁吸状态: {dock_str}  线圈电压/电流: {status.get('tx_voltage_mv', -1)} mV / {status.get('tx_current_ma', -1)} mA")
+    bt_conn = status.get("bt_connected")
+    bt_paired = status.get("bt_paired")
+    bt_rssi = status.get("bt_rssi")
+    bt_parts = [
+        "已连接" if bt_conn else "未连接",
+        f"已配对: {'是' if bt_paired else '否'}",
+        f"名称: {status.get('bt_name') or 'N/A'}",
+        f"MAC: {status.get('pen_address') or 'N/A'}",
+    ]
+    if isinstance(bt_rssi, int):
+        bt_parts.append(f"RSSI: {bt_rssi} dBm")
+    print("蓝牙连接: " + "  ".join(bt_parts))
+    bat = status.get("battery", -1)
+    src = status.get("battery_source", "none")
+    print(f"当前电量: {f'{bat}% ({src})' if bat >= 0 else '未知'}  分量: {status.get('battery_sources')}")
+    print(f"触控笔扫描 (nt36536): {'已开启' if cfg.get('pen_scan') else '已关闭'}  型号协议: {cfg.get('pen_mode')}  防误触: {cfg.get('palm_reject')}")
+    print(
+        f"固件灵敏度/防抖: pen_jitter={cfg.get('pen_jitter_level')}  "
+        f"touch_sensitive={cfg.get('touch_sensitive_level')}  touch_smooth={cfg.get('touch_smooth_level')}"
+    )
+    hid_dev = status.get("hid_device") or "未连接"
+    grab_str = "已拦截防冲突" if status.get("hid_grabbed") else "未拦截"
+    print(f"实体侧键 (BLE HID): {hid_dev} ({grab_str})  当前绑定: {cfg.get('button_action', 'key:e')}  触发次数: {status.get('button_count', 0)}")
+    if kwin_path:
+        print(f"KWin 绘图板 ({kwin_path}): pressureCurve={kwin_info['pressureCurve']}  group={kwin_info['deviceGroupId']}")
+    else:
+        print("KWin 绘图板: 未在线或非图形会话")
+    return 0
+
+
+def cmd_sensitivity(preset_or_curve: str, jitter: str | None) -> int:
+    curve = validate_pressure_curve(preset_or_curve)
+    if not curve:
+        print(
+            f"无效压感曲线: {preset_or_curve!r}，可选 soft / balanced / firm 或形如 '0,0;0.3,0.6;1,1;'",
+            file=sys.stderr,
+        )
+        return 2
+
+    bus, kwin_path, _props = find_kwin_pen_device()
+    if bus and kwin_path:
+        try:
+            bus.call_sync(
+                KWIN_BUS,
+                kwin_path,
+                DBUS_PROPS,
+                "Set",
+                GLib.Variant("(ssv)", (KWIN_DEV_IFACE, "pressureCurve", GLib.Variant("s", curve))),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except GLib.Error as exc:
+            print(f"警告: 实时写入 KWin 失败 ({exc})，已写入配置文件。", file=sys.stderr)
+    update_kcminputrc_pressure_curve(Path.home() / ".config/kcminputrc", curve)
+    print(f"压感曲线已设置为: {curve}")
+
+    if jitter is not None:
+        ok, msg = call_stylus_daemon("SetConfig", GLib.Variant("(ss)", ("pen_jitter_level", jitter)))
+        print(f"pen_jitter_level: {msg}")
+        return 0 if ok else 1
+    return 0
+
+
+def cmd_set_cfg(key: str, value: str) -> int:
+    ok, msg = call_stylus_daemon("SetConfig", GLib.Variant("(ss)", (key, value)))
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_pair() -> int:
+    ok, msg = call_stylus_daemon("StartPairing")
+    print(f"已发起蓝牙唤醒与配对流程: {msg}")
+    if not ok:
+        return 1
+    for sec in range(1, 16):
+        time.sleep(1)
+        try:
+            raw, = call_stylus_daemon("GetStatus", None, "(s)")
+            st = json.loads(raw)
+        except Exception as exc:
+            print(f"[{sec:02d}s] 读取状态失败: {exc}", file=sys.stderr)
+            continue
+        bat = st.get("battery", -1)
+        bat_str = f"{bat}%" if bat >= 0 else "未知"
+        print(
+            f"[{sec:02d}s] docked={st.get('docked')} paired={st.get('bt_paired')} "
+            f"connected={st.get('bt_connected')} battery={bat_str} mac={st.get('pen_address') or 'N/A'}"
+        )
+        if st.get("bt_connected"):
+            print("手写笔蓝牙已成功连接！")
+            return 0
+    print("15 秒内尚未完成连接，可查看 journalctl -u opd2413-stylus.service 排查细节。")
+    return 1
+
+
+def cmd_gatt(as_json: bool) -> int:
+    raw, = call_stylus_daemon("DumpGatt", None, "(s)")
+    data = json.loads(raw)
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if "error" in data:
+        print(f"GATT 查询失败: {data['error']}", file=sys.stderr)
+        return 1
+    print(f"设备: {data.get('name') or 'N/A'}  MAC: {data.get('address')}  已连接: {data.get('connected')}  服务已解析: {data.get('services_resolved')}")
+    if data.get("uuids"):
+        print("UUIDs:", ", ".join(data["uuids"]))
+    for svc in data.get("services", []):
+        print(f"  Service {svc.get('uuid')} ({svc.get('path')})")
+        for ch in svc.get("characteristics", []):
+            val = f"  val=0x{ch['value_hex']}" if ch.get("value_hex") else ""
+            print(f"    Char {ch.get('uuid')} flags={ch.get('flags')}{val}")
+    return 0
+
+
+def cmd_button(action: str) -> int:
+    arg = action.strip()
+    if arg == "show":
+        raw, = call_stylus_daemon("GetStatus", None, "(s)")
+        st = json.loads(raw)
+        cfg = st.get("config", {})
+        print(
+            f"当前按键绑定: {cfg.get('button_action', 'key:e')}  "
+            f"HID: {st.get('hid_device') or '未连接'} (grabbed={st.get('hid_grabbed')})  "
+            f"累计触发: {st.get('button_count', 0)}"
+        )
+        return 0
+    if arg == "test":
+        ok, msg = call_stylus_daemon("SimulateButton")
+        print(msg)
+        return 0 if ok else 1
+    return cmd_set_cfg("button_action", arg)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="opd-stylus", description="一加官方智能手写笔控制工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="查看吸附、充电、蓝牙、电量与压感状态")
+    p_st.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    p_sen = sub.add_parser("sensitivity", help="设置压感曲线与笔防抖灵敏度")
+    p_sen.add_argument("curve", help="soft / balanced / firm 或自定义曲线 '0,0;0.3,0.6;1,1;'")
+    p_sen.add_argument("--jitter", help="固件笔防抖档位 (default 或 0..255)")
+
+    p_palm = sub.add_parser("palm", help="设置防误触策略")
+    p_palm.add_argument("mode", choices=("smart", "strict"), help="smart: 硬件手掌识别+libinput仲裁; strict: 笔悬停时严格屏蔽全部触摸")
+
+    p_mode = sub.add_parser("mode", help="设置 NT36536 笔协议型号")
+    p_mode.add_argument("model", choices=("havon", "maxeye", "maxeye2", "sunwoda", "maxeye3"))
+
+    p_scan = sub.add_parser("scan", help="开关手写笔扫描")
+    p_scan.add_argument("state", choices=("on", "off"))
+
+    p_tt = sub.add_parser("touch-tune", help="调节触摸灵敏度与平滑度")
+    p_tt.add_argument("--sensitive", help="default 或 0..255")
+    p_tt.add_argument("--smooth", help="default 或 0..255")
+
+    sub.add_parser("wake-ble", help="通过充电线圈发送 FSK 唤醒手写笔蓝牙")
+    sub.add_parser("reconnect", help="重新触发手写笔蓝牙配对与连接")
+    sub.add_parser("pair", help="立即发送 FSK 唤醒并执行 15 秒蓝牙配对轮询")
+    p_gatt = sub.add_parser("gatt", help="输出已连接手写笔的 BLE GATT 服务与特征树")
+    p_gatt.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_btn = sub.add_parser("button", help="查看、测试或配置实体侧键蓝牙动作 (OPN2405)")
+    p_btn.add_argument(
+        "action",
+        nargs="?",
+        default="show",
+        help="show | test | eraser | undo | redo | brush | screenshot | next | prev | playpause | f13 | disabled | passthrough | key:<combo> | cmd:<command>",
+    )
+    sub.add_parser("gui", help="打开 OPD Pen 控制与实时感应监控界面")
+    sub.add_parser("settings", help="打开 KDE 绘图板系统设置")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.cmd == "status":
+        return cmd_status(args.json)
+    if args.cmd == "sensitivity":
+        return cmd_sensitivity(args.curve, args.jitter)
+    if args.cmd == "palm":
+        return cmd_set_cfg("palm_reject", args.mode)
+    if args.cmd == "mode":
+        return cmd_set_cfg("pen_mode", args.model)
+    if args.cmd == "scan":
+        return cmd_set_cfg("pen_scan", "true" if args.state == "on" else "false")
+    if args.cmd == "touch-tune":
+        rc = 0
+        if args.sensitive is not None:
+            rc |= cmd_set_cfg("touch_sensitive_level", args.sensitive)
+        if args.smooth is not None:
+            rc |= cmd_set_cfg("touch_smooth_level", args.smooth)
+        if args.sensitive is None and args.smooth is None:
+            print("请至少指定 --sensitive 或 --smooth", file=sys.stderr)
+            return 2
+        return rc
+    if args.cmd == "wake-ble":
+        ok, msg = call_stylus_daemon("WakeBluetooth")
+        print(msg)
+        return 0 if ok else 1
+    if args.cmd == "reconnect":
+        ok, msg = call_stylus_daemon("Reconnect")
+        print(msg)
+        return 0 if ok else 1
+    if args.cmd == "pair":
+        return cmd_pair()
+    if args.cmd == "gatt":
+        return cmd_gatt(args.json)
+    if args.cmd == "button":
+        return cmd_button(args.action)
+    if args.cmd == "gui":
+        subprocess.Popen(["opd-pen"], start_new_session=True)
+        return 0
+    if args.cmd == "settings":
+        subprocess.Popen(["systemsettings", "kcm_tablet"], start_new_session=True)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

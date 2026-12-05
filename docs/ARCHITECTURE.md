@@ -125,6 +125,7 @@ Fedora 是在运行中的 Armada 里装进新子卷的（没有重新 mkfs），
 | `opd2413-polkit-kde` | 带“开始人脸识别”显式确认按钮的 `polkit-kde` 下游补丁包 | 桌面 / 安全 |
 | `opd2413-netshare` | 跨设备 BLE + 5 GHz P2P 自动网络共享服务与托盘界面 | 设备 / 网络 |
 | `opd2413-gaming` | 游戏性能基座：sysctl、udev（16 ms GPU polling/`/dev/ntsync`）、`teo` tmpfiles、PipeWire 防爆音底限、`opd-game` 与无风扇 `opd-power` | 设备 / 性能 |
+| `opd2413-stylus` | 手写笔集成：`libinput` 设备组防误触、`CPS8601` 吸附/电量/蓝牙自动配对守护进程、BLE HID `KEY_F21` 侧键拦截自定义（`/dev/uinput`）、`OPD Pen` Qt6 实时感应监控界面及 KDE 原生 `StatusNotifierItem` 硬件托盘 | 设备 / 桌面 |
 | `opd2413-desktop` | KDE 默认值：缩放、电源键与合盖行为、屏幕键盘 | 桌面策略 |
 | `opd2413-mesa`（仅在需要时） | 带补丁的 Mesa。先验证 Fedora 45 自带的 26.2.6 能否驱动 Adreno 830 | 设备 |
 
@@ -172,7 +173,7 @@ ColorOS 的内核模块（6.6 GKI）和 HAL（bionic）不能在 Fedora 上加�
 所以这 9 个文件暂时由 `opd2413-firmware` 提供，Fedora 收录后删除。
 
 **不支持、也不计划支持**：SUPERVOOC / UFCS 快充、指纹、原厂相机算法（ICP）、Widevine / HDCP、
-NFC、手写笔（用户决定忽略）。详见 [HARDWARE.md](HARDWARE.md)。
+NFC。详见 [HARDWARE.md](HARDWARE.md)。
 
 ## 7. initramfs
 

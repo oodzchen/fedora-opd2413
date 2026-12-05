@@ -153,3 +153,11 @@
 # DRM atomic EBUSY race fix: signal hw_done before sending the page-flip event
 2456-drm-msm-signal-hw_done-before-sending-the-page-flip-.patch
 
+
+# OnePlus official smart stylus: CPS8601 wireless charger, uevents, and NT36536 pen tilt/palm/sensitivity
+2457-soc-qcom-pmic_glink-add-pmic_glink_client_neuter.patch
+2458-power-supply-add-CPS8601-wireless-pen-charger-driver.patch
+2459-arm64-dts-qcom-sm8750-oneplus-pad2pro-describe-CPS8601.patch
+2460-power-supply-cps8601-emit-uevents-for-attach-soc-and.patch
+2461-Input-nt36536-enable-pen-scan-by-default-and-clean-up.patch
+2462-Input-nt36536-fix-pen-tilt-palm-rejection-and-sensit.patch

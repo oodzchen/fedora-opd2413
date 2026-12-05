@@ -1,0 +1,67 @@
+From 158aae0324000000000000000000000000000001 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:00:00 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8750-oneplus-pad2pro: describe CPS8601 pen charger
+
+Add the CPS8601 inductive pen charger node on &i2c_hub_3 (0x41) and its
+stock pull-up interrupt pinctrl state on gpio172, matching
+yzddmr6/linux-sm8750 sm8750-erhai.dts (at commit 158aae0324).
+
+Signed-off-by: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8750-oneplus-pad2pro.dts b/arch/arm64/boot/dts/qcom/sm8750-oneplus-pad2pro.dts
+--- a/arch/arm64/boot/dts/qcom/sm8750-oneplus-pad2pro.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-oneplus-pad2pro.dts
+@@ -1629,6 +1629,38 @@
+ 	};
+ };
+ 
++/*
++ * CPS8601 inductive pen charger (TX coil for the stylus). Five TLMM lines
++ * from the stock dtbo fragment@80: int 172, sleep 106, scan 56,
++ * off_state 107, sw_en 105. The interrupt line carries the stock
++ * pull-up (wls_charge_int_active in oplus-chg-erhai-common.dtsi).
++ */
++&i2c_hub_3 {
++	status = "okay";
++
++	cps8601: pen-charger@41 {
++		compatible = "oplus,wls-charger-cps8601";
++		reg = <0x41>;
++
++		pinctrl-0 = <&pen_charger_int_default>;
++		pinctrl-names = "default";
++
++		int-gpios = <&tlmm 172 GPIO_ACTIVE_HIGH>;
++		sleep-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
++		scan-gpios = <&tlmm 56 GPIO_ACTIVE_HIGH>;
++		/* tlmm 107 is the stock "wls_off_state" line: high = charge
++		 * inhibit, low = allow (vendor GP_3).  It is NOT a boost
++		 * enable -- the coil rail is hboost via ADSP glink. */
++		off-state-gpios = <&tlmm 107 GPIO_ACTIVE_HIGH>;
++		sw-en-gpios = <&tlmm 105 GPIO_ACTIVE_HIGH>;
++
++		oplus,ocp-threshold = <500>;
++		oplus,ovp-threshold = <12000>;
++		oplus,lvp-threshold = <4000>;
++		oplus,fod-threshold = <400>;
++	};
++};
++
+ &i2c_hub_4 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+@@ -2063,6 +2095,13 @@
+ 		input-enable;
+ 	};
+ 
++	pen_charger_int_default: pen-charger-int-default-state {
++		pins = "gpio172";
++		function = "gpio";
++		bias-pull-up;
++		drive-strength = <2>;
++	};
++
+ 	qupv3_se4_spi: qupv3-se4-spi-state {
+ 		miso-pins {
+ 			pins = "gpio48";

@@ -1,0 +1,312 @@
+#!/usr/bin/python3
+"""Session desktop notification daemon for OnePlus Smart Stylus events."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+try:
+    from gi.repository import GLibUnix
+except ImportError:  # pragma: no cover - fallback for older PyGObject
+    GLibUnix = None
+
+STYLUS_BUS = "io.github.opd2413.Stylus"
+STYLUS_PATH = "/io/github/opd2413/Stylus"
+STYLUS_IFACE = "io.github.opd2413.Stylus"
+
+NOTIFY_BUS = "org.freedesktop.Notifications"
+NOTIFY_PATH = "/org/freedesktop/Notifications"
+NOTIFY_IFACE = "org.freedesktop.Notifications"
+
+LOW_BAT_THRESHOLD = 15
+LOW_BAT_RESET = 20
+
+
+def format_dock_notification(
+    docked: bool,
+    battery: int,
+    charging: bool,
+    name: str,
+    bt_connected: bool = False,
+) -> tuple[str, str, str]:
+    """Build (title, body, icon) for dock attach/detach notifications."""
+    pen_name = name.strip() or "一加智能手写笔"
+    if docked:
+        title = f"{pen_name} 已吸附"
+        if battery >= 100:
+            body = "已充满 · 电量 100%"
+            icon = "battery-full-charged"
+        elif 0 <= battery < 100:
+            state = "正在无线充电" if charging else "已吸附"
+            body = f"{state} · 电量 {battery}%"
+            icon = "battery-good-charging" if battery >= 40 else "battery-low-charging"
+        else:
+            body = "正在无线充电 · 正在读取电量与配对蓝牙..."
+            icon = "battery-good-charging"
+        if bt_connected:
+            body += " · 蓝牙已连接"
+        return title, body, icon
+
+    title = f"{pen_name} 已取下"
+    parts: list[str] = []
+    if 0 <= battery <= 100:
+        parts.append(f"电量 {battery}%")
+    parts.append("蓝牙已连接" if bt_connected else "可使用压感书写")
+    return title, " · ".join(parts), "input-tablet"
+
+
+class StylusNotifier:
+    """Subscribe to system stylus D-Bus signals and display KDE notifications."""
+
+    def __init__(self, sys_bus: Gio.DBusConnection, ses_bus: Gio.DBusConnection):
+        self.sys_bus = sys_bus
+        self.ses_bus = ses_bus
+        self.notify_owner = ""
+        self.docked = False
+        self.bt_connected = False
+        self.battery = -1
+        self.charging = False
+        self.pen_name = "一加智能手写笔"
+        self.dock_notify_id = 0
+        self.dock_notify_ts = 0.0
+        self.low_bat_notified = False
+
+    def start(self) -> None:
+        Gio.bus_watch_name_on_connection(
+            self.ses_bus,
+            NOTIFY_BUS,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_notify_appeared,
+            self._on_notify_vanished,
+        )
+        self.sys_bus.signal_subscribe(
+            STYLUS_BUS,
+            STYLUS_IFACE,
+            None,
+            STYLUS_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_stylus_signal,
+        )
+        self.ses_bus.signal_subscribe(
+            NOTIFY_BUS,
+            NOTIFY_IFACE,
+            "ActionInvoked",
+            NOTIFY_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_action_invoked,
+        )
+        self.ses_bus.signal_subscribe(
+            NOTIFY_BUS,
+            NOTIFY_IFACE,
+            "NotificationClosed",
+            NOTIFY_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_notify_closed,
+        )
+
+    def _on_notify_appeared(self, _bus: Gio.DBusConnection, _name: str, owner: str) -> None:
+        self.notify_owner = owner
+
+    def _on_notify_vanished(self, _bus: Gio.DBusConnection, _name: str) -> None:
+        self.notify_owner = ""
+        self.dock_notify_id = 0
+
+    def _on_notify_closed(self, _bus, _sender, _path, _iface, _member, params) -> None:
+        nid, _reason = params.unpack()
+        if nid == self.dock_notify_id:
+            self.dock_notify_id = 0
+
+    def _on_action_invoked(self, _bus, _sender, _path, _iface, _member, params) -> None:
+        nid, action_key = params.unpack()
+        if nid and action_key == "settings":
+            cmd = ["opd-pen"] if shutil.which("opd-pen") else ["systemsettings", "kcm_tablet"]
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+
+    def _send_notification(
+        self,
+        title: str,
+        body: str,
+        icon: str,
+        replaces_id: int = 0,
+        timeout_ms: int = 4500,
+        actions: list[str] | None = None,
+        urgency: int = 1,
+    ) -> int:
+        if not self.notify_owner:
+            return 0
+        acts = actions or []
+        hints = {
+            "urgency": GLib.Variant("y", urgency),
+            "desktop-entry": GLib.Variant("s", "kcm_tablet"),
+        }
+        try:
+            res = self.ses_bus.call_sync(
+                self.notify_owner,
+                NOTIFY_PATH,
+                NOTIFY_IFACE,
+                "Notify",
+                GLib.Variant(
+                    "(susssasa{sv}i)",
+                    (
+                        "一加智能手写笔",
+                        replaces_id,
+                        icon,
+                        title,
+                        body,
+                        acts,
+                        hints,
+                        timeout_ms,
+                    ),
+                ),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            return int(res.unpack()[0])
+        except GLib.Error:
+            return 0
+
+    def _on_stylus_signal(self, _bus, _sender, _path, _iface, member: str, params: GLib.Variant) -> None:
+        if member == "DockedChanged":
+            docked, bat, charging, _addr, name = params.unpack()
+            self.docked = bool(docked)
+            if bat >= 0:
+                self.battery = int(bat)
+            self.charging = bool(charging)
+            if name:
+                self.pen_name = str(name)
+            if self.docked or self.charging:
+                self.low_bat_notified = False
+
+            title, body, icon = format_dock_notification(
+                self.docked, self.battery, self.charging, self.pen_name, self.bt_connected
+            )
+            acts = ["settings", "压感与笔设置"] if self.docked else []
+            nid = self._send_notification(
+                title,
+                body,
+                icon,
+                replaces_id=self.dock_notify_id,
+                timeout_ms=4500 if self.docked else 3000,
+                actions=acts,
+            )
+            if nid:
+                self.dock_notify_id = nid
+                self.dock_notify_ts = time.monotonic()
+
+        elif member == "Mislocated":
+            nid = self._send_notification(
+                "手写笔吸附位置偏移",
+                "请重新对准平板侧边磁吸充电区，确保无线充电与蓝牙握手正常。",
+                "dialog-warning",
+                replaces_id=self.dock_notify_id,
+                timeout_ms=5000,
+            )
+            if nid:
+                self.dock_notify_id = nid
+                self.dock_notify_ts = time.monotonic()
+
+        elif member == "BatteryChanged":
+            bat, _src, charging = params.unpack()
+            self.battery = int(bat)
+            self.charging = bool(charging)
+
+            if self.docked and self.dock_notify_id and (time.monotonic() - self.dock_notify_ts < 12.0):
+                title, body, icon = format_dock_notification(
+                    True, self.battery, self.charging, self.pen_name, self.bt_connected
+                )
+                self._send_notification(
+                    title,
+                    body,
+                    icon,
+                    replaces_id=self.dock_notify_id,
+                    timeout_ms=4500,
+                    actions=["settings", "压感与笔设置"],
+                )
+
+            if 0 <= self.battery <= LOW_BAT_THRESHOLD and not self.charging and not self.docked:
+                if not self.low_bat_notified:
+                    self.low_bat_notified = True
+                    self._send_notification(
+                        f"{self.pen_name} 电量低 ({self.battery}%)",
+                        "请将手写笔吸附至平板侧边进行无线充电。",
+                        "battery-caution",
+                        timeout_ms=6000,
+                    )
+            elif self.battery >= LOW_BAT_RESET or self.charging:
+                self.low_bat_notified = False
+
+        elif member == "ConnectionChanged":
+            connected, name, _addr = params.unpack()
+            self.bt_connected = bool(connected)
+            if name:
+                self.pen_name = str(name)
+            if self.docked and self.dock_notify_id and (time.monotonic() - self.dock_notify_ts < 12.0):
+                title, body, icon = format_dock_notification(
+                    True, self.battery, self.charging, self.pen_name, self.bt_connected
+                )
+                self._send_notification(
+                    title,
+                    body,
+                    icon,
+                    replaces_id=self.dock_notify_id,
+                    timeout_ms=4500,
+                    actions=["settings", "压感与笔设置"],
+                )
+
+        elif member == "ButtonEvent":
+            _button, _action, binding = params.unpack()
+            b_str = str(binding)
+            if b_str.startswith("cmd:"):
+                cmd_str = b_str[4:].strip()
+                if cmd_str:
+                    try:
+                        subprocess.Popen(
+                            ["/bin/sh", "-lc", cmd_str],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    except OSError:
+                        pass
+
+
+def main() -> int:
+    sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    ses_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    notifier = StylusNotifier(sys_bus, ses_bus)
+    notifier.start()
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        if GLibUnix is not None and hasattr(GLibUnix, "signal_add"):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+        else:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

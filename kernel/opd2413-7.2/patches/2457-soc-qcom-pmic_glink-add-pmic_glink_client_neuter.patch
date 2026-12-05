@@ -1,0 +1,72 @@
+From b010fe70fb000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 00:00:00 +0800
+Subject: [PATCH] soc: qcom: pmic_glink: add pmic_glink_client_neuter()
+
+Park a client's callbacks on no-ops before its owning module unloads,
+since pmic_glink has no unregister API. Required by modular sibling
+GLINK clients such as the CPS8601 inductive pen charger driver.
+
+Imported from yzddmr6/linux-sm8750 commit b010fe70fb (derived from
+linux-sm8750-erhai commit af5949fb9).
+Signed-off-by: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+---
+ drivers/soc/qcom/pmic_glink.c       | 29 +++++++++++++++++++++++++++++
+ include/linux/soc/qcom/pmic_glink.h |  2 ++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index def01bf06ab8..78429751c3c3 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -105,6 +105,35 @@ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ }
+ EXPORT_SYMBOL_GPL(devm_pmic_glink_client_alloc);
+ 
++static void pmic_glink_noop_cb(const void *data, size_t len, void *priv) {}
++static void pmic_glink_noop_pdr(void *priv, int state) {}
++
++/* Park a client's callbacks on no-ops: pmic_glink has no unregister API,
++ * so a client whose owner module is about to unload must stop pointing
++ * into soon-to-be-freed module text.  The client stays registered. */
++void pmic_glink_client_neuter(struct pmic_glink_client *client)
++{
++	struct pmic_glink *pg = client->pg;
++	unsigned long flags;
++
++	/* client->pg comes from the parent device's drvdata, which is only a
++	 * pmic_glink when the client really was allocated through
++	 * devm_pmic_glink_client_alloc().  A caller that reached us any other
++	 * way would hand us garbage here; stay harmless instead of writing
++	 * through it. */
++	if (!pg)
++		return;
++
++	/* The dispatch path reads these three fields under pg->client_lock,
++	 * so the teardown has to take the same lock or the two race. */
++	spin_lock_irqsave(&pg->client_lock, flags);
++	client->cb = pmic_glink_noop_cb;
++	client->pdr_notify = pmic_glink_noop_pdr;
++	client->priv = NULL;
++	spin_unlock_irqrestore(&pg->client_lock, flags);
++}
++EXPORT_SYMBOL_GPL(pmic_glink_client_neuter);
++
+ void pmic_glink_client_register(struct pmic_glink_client *client)
+ {
+ 	struct pmic_glink *pg = client->pg;
+diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
+index 7cddf1027752..b4b51a71b64e 100644
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -28,6 +28,8 @@ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ 						       void (*cb)(const void *, size_t, void *),
+ 						       void (*pdr)(void *, int),
+ 						       void *priv);
++void pmic_glink_client_neuter(struct pmic_glink_client *client);
++
+ void pmic_glink_client_register(struct pmic_glink_client *client);
+ 
+ #endif
+-- 
+2.47.0

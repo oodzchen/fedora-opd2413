@@ -1,0 +1,11 @@
+# Pair the Novatek NT36536 touchscreen and active stylus input devices into the
+# same libinput device group so libinput enables touch arbitration (palm
+# rejection) reliably whenever the pen is in proximity.
+ACTION=="remove", GOTO="opd2413_stylus_end"
+SUBSYSTEM!="input", GOTO="opd2413_stylus_end"
+KERNEL!="event[0-9]*", GOTO="opd2413_stylus_end"
+
+ATTRS{name}=="NVTCapacitiveTouchScreen|NVTCapacitivePen", \
+  ENV{LIBINPUT_DEVICE_GROUP}="spi/nt36536"
+
+LABEL="opd2413_stylus_end"

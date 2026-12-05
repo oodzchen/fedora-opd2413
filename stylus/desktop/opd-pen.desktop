@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=OPD Pen
+Name[zh_CN]=OPD Pen
+GenericName=Stylus Control & Live Telemetry
+GenericName[zh_CN]=手写笔控制与实时感应监控
+Comment=OPD2413 stylus hardware telemetry, side button mapping, and sensitivity control
+Comment[zh_CN]=OPD2413 手写笔硬件实时感应监控、实体侧键自定义与压感调节
+Exec=/usr/bin/opd-pen
+Icon=input-tablet
+Terminal=false
+Categories=Settings;HardwareSettings;Qt;
+Keywords=stylus;pen;opd;oneplus;opn2405;tablet;pressure;tilt;
+StartupNotify=true

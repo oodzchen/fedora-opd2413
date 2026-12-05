@@ -1,0 +1,19 @@
+[Unit]
+Description=OnePlus Smart Stylus hardware and Bluetooth daemon (OPD2413)
+After=bluetooth.service systemd-udevd.service
+Wants=bluetooth.service
+
+[Service]
+Type=dbus
+BusName=io.github.opd2413.Stylus
+ExecStart=/usr/libexec/opd2413/stylus-daemon
+Restart=on-failure
+RestartSec=3
+StateDirectory=opd2413/stylus
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=-/var/lib/opd2413/stylus
+
+[Install]
+WantedBy=multi-user.target

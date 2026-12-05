@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Colin <colin@opd2413.local>
+Date: Sat, 5 Dec 2026 10:20:00 +0800
+Subject: [PATCH] power: supply: cps8601: emit uevents for attach, soc, and mislocated states
+
+Upstream cps8601 only emits a bare KOBJ_CHANGE uevent when pen_addr changes,
+leaving userspace unable to distinguish magnetic attachment, misplacement
+warnings, or coil SOC updates without polling sysfs.
+
+Emit structured KOBJ_CHANGE uevents (PEN_EVENT=attach|detach|address|soc|
+mislocated along with PEN_PRESENT, PEN_SOC, and PEN_ADDRESS) while keeping
+the upstream power-up and hboost state machine untouched, rate-limiting
+mislocated notifications to 500 ms via ktime_get_boottime() and clearing
+docked state on suspend.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+diff --git a/drivers/power/supply/cps8601.c b/drivers/power/supply/cps8601.c
+--- a/drivers/power/supply/cps8601.c
++++ b/drivers/power/supply/cps8601.c
+@@ -38,6 +38,7 @@
+ #include <linux/suspend.h>
+ #include <linux/delay.h>
+ #include <linux/completion.h>
++#include <linux/ktime.h>
+ #include <linux/firmware.h>
+ #include <linux/mutex.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+@@ -195,6 +196,7 @@
+ 	u16			chip_id;
+ 	int			pen_soc;
+ 	bool			present;
++	ktime_t			last_mislocated;
+ 	u64			pen_addr;
+ 	u64			frame_addr;
+ 	u32			frame_check;
+@@ -826,12 +828,29 @@
+  * drivers/power/supply/oplus_cps8601.c (Oplus, GPL-2.0-only).
+  * The check frame and both address fragments belong to one docking.
+  */
++static void cps8601_notify_uevent(struct cps8601 *chip, const char *event)
++{
++	char ev_str[32];
++	char present_str[20];
++	char soc_str[20];
++	char addr_str[32];
++	char *envp[] = { ev_str, present_str, soc_str, addr_str, NULL };
++
++	snprintf(ev_str, sizeof(ev_str), "PEN_EVENT=%s", event);
++	snprintf(present_str, sizeof(present_str), "PEN_PRESENT=%d",
++		 READ_ONCE(chip->present) ? 1 : 0);
++	snprintf(soc_str, sizeof(soc_str), "PEN_SOC=%d", READ_ONCE(chip->pen_soc));
++	snprintf(addr_str, sizeof(addr_str), "PEN_ADDRESS=%012llX",
++		 READ_ONCE(chip->pen_addr));
++	kobject_uevent_env(&chip->dev->kobj, KOBJ_CHANGE, envp);
++}
++
+ static void cps8601_forget_pen(struct cps8601 *chip)
+ {
+ 	chip->frame_addr = 0;
+ 	chip->have_check = false;
+ 	if (xchg(&chip->pen_addr, 0))
+-		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
++		cps8601_notify_uevent(chip, "address");
+ }
+ 
+ static void cps8601_pen_address(struct cps8601 *chip, const u8 *frame)
+@@ -857,7 +876,7 @@
+ 	if (chip->present && addr && addr != GENMASK_ULL(47, 0) && chip->have_check &&
+ 	    (((addr >> 24) ^ addr) & 0xffffff) == chip->frame_check &&
+ 	    xchg(&chip->pen_addr, addr) != addr)
+-		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
++		cps8601_notify_uevent(chip, "address");
+ }
+ 
+ static void cps8601_handle_rx_frame(struct cps8601 *chip)
+@@ -874,11 +893,15 @@
+ 	}
+ 
+ 	if (frame[0] == 0x28 && frame[1] == 0x17) {
++		int old_soc = chip->pen_soc;
++
+ 		chip->pen_soc = frame[2];
+ 		if (chip->pen_soc >= 100)
+ 			dev_info(chip->dev, "pen full\n");
+ 		else
+ 			dev_info(chip->dev, "pen soc %d%%\n", chip->pen_soc);
++		if (chip->pen_soc != old_soc)
++			cps8601_notify_uevent(chip, "soc");
+ 	} else if (frame[0] == 0x48) {
+ 		cps8601_pen_address(chip, frame);
+ 	}
+@@ -918,13 +941,15 @@
+ 		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
+ 		cps8601_forget_pen(chip);
+ 		chip->present = true;
++		cps8601_notify_uevent(chip, "attach");
+ 		schedule_work(&chip->attach_work);
+ 		dev_info(chip->dev, "pen attached (ping width %d)\n", width);
+ 	}
+ 	if (active & CPS8601_IRQ_RX_DETACH) {
+ 		chip->present = false;
+-		cps8601_forget_pen(chip);
+ 		chip->pen_soc = -1;
++		cps8601_forget_pen(chip);
++		cps8601_notify_uevent(chip, "detach");
+ 		dev_info(chip->dev, "pen removed\n");
+ 	}
+ 	if (active & CPS8601_IRQ_RX_FRAME)
+@@ -940,8 +965,16 @@
+ 	}
+ 	if (active & CPS8601_IRQ_PING_OK)
+ 		dev_dbg(chip->dev, "ping detected\n");
+-	if (active & CPS8601_IRQ_MISLOCATED)
++	if (active & CPS8601_IRQ_MISLOCATED) {
++		ktime_t now = ktime_get_boottime();
++
+ 		dev_warn(chip->dev, "pen mislocated\n");
++		if (!chip->last_mislocated ||
++		    ktime_ms_delta(now, chip->last_mislocated) >= 500) {
++			chip->last_mislocated = now;
++			cps8601_notify_uevent(chip, "mislocated");
++		}
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1232,11 +1265,17 @@
+ 		chip->irq_armed = false;
+ 	}
+ 	cancel_work_sync(&chip->attach_work);
+-	cps8601_power_off(chip);
+-	chip->ready = false;
+-	chip->present = false;
+-	cps8601_forget_pen(chip);
+-	chip->pen_soc = -1;
++	{
++		bool was_present = chip->present;
++
++		cps8601_power_off(chip);
++		chip->ready = false;
++		chip->present = false;
++		chip->pen_soc = -1;
++		cps8601_forget_pen(chip);
++		if (was_present)
++			cps8601_notify_uevent(chip, "detach");
++	}
+ 	active = chip->hboost_active;
+ 	ret = cps8601_hboost_req(chip, 0);
+ 	/* An unavailable optional charger must not prevent system sleep. */

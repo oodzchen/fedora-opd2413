@@ -1,0 +1,1861 @@
+#!/usr/bin/python3
+"""Native Qt6 (PySide6) control panel and real-time hardware sensor monitor for OPD Pen (OPN2405)."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from gi.repository import Gio, GLib
+from PySide6 import QtCore, QtGui, QtWidgets
+
+STYLUS_BUS = "io.github.opd2413.Stylus"
+STYLUS_PATH = "/io/github/opd2413/Stylus"
+STYLUS_IFACE = "io.github.opd2413.Stylus"
+
+KWIN_BUS = "org.kde.KWin"
+KWIN_INPUT_PATH = "/org/kde/KWin/InputDevice"
+KWIN_MGR_IFACE = "org.kde.KWin.InputDeviceManager"
+KWIN_DEV_IFACE = "org.kde.KWin.InputDevice"
+DBUS_PROPS = "org.freedesktop.DBus.Properties"
+
+MAX_PRESSURE_LEVELS = 16384
+RAW_DIGITIZER_X_MAX = 33919
+RAW_DIGITIZER_Y_MAX = 23999
+LOW_BATTERY_PCT = 15
+
+SYSTEM_STATUS_ICON_DIR = Path("/usr/share/icons/hicolor/scalable/status")
+LOCAL_STATUS_ICON_DIR = Path(__file__).resolve().parent.parent / "icons/status"
+
+PRESSURE_PRESETS = [
+    ("soft", "轻柔 (易出细重变化)", "0,0;0.25,0.55;0.6,0.85;1,1;"),
+    ("balanced", "均衡 (线性默认)", "0,0;1,1;"),
+    ("firm", "偏硬 (需更大力才满压感)", "0,0;0.4,0.2;0.75,0.6;1,1;"),
+]
+
+BUTTON_PRESET_ITEMS = [
+    ("切换橡皮擦 (E)", "key:e"),
+    ("撤销 (Ctrl+Z)", "key:ctrl+z"),
+    ("重做 (Ctrl+Shift+Z)", "key:ctrl+shift+z"),
+    ("切换画笔 (B)", "key:b"),
+    ("区域截屏 (Spectacle)", "cmd:spectacle -r"),
+    ("演示翻下一页 (PageDown)", "key:pagedown"),
+    ("演示翻上一页 (PageUp)", "key:pageup"),
+    ("媒体播放 / 暂停", "key:playpause"),
+    ("无冲突功能键 (F13)", "key:f13"),
+    ("仅屏蔽防误触 (无动作)", "disabled"),
+    ("原始直通 (不过滤 F21)", "passthrough"),
+    ("自定义快捷键 (key:...)", "__custom_key__"),
+    ("自定义桌面命令 (cmd:...)", "__custom_cmd__"),
+]
+
+PEN_MODE_ITEMS = [
+    ("havon (默认原厂协议)", "havon"),
+    ("maxeye", "maxeye"),
+    ("maxeye2", "maxeye2"),
+    ("sunwoda", "sunwoda"),
+    ("maxeye3", "maxeye3"),
+]
+
+SNI_WATCHER_BUS = "org.kde.StatusNotifierWatcher"
+SNI_WATCHER_PATH = "/StatusNotifierWatcher"
+SNI_WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+SNI_OBJ_PATH = "/StatusNotifierItem"
+SNI_IFACE = "org.kde.StatusNotifierItem"
+DBUSMENU_OBJ_PATH = "/MenuBar"
+DBUSMENU_IFACE = "com.canonical.dbusmenu"
+
+SNI_INTROSPECTION_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property access="read" type="s" name="Category"/>
+    <property access="read" type="s" name="Id"/>
+    <property access="read" type="s" name="Title"/>
+    <property access="read" type="s" name="Status"/>
+    <property access="read" type="i" name="WindowId"/>
+    <property access="read" type="s" name="IconThemePath"/>
+    <property access="read" type="o" name="Menu"/>
+    <property access="read" type="b" name="ItemIsMenu"/>
+    <property access="read" type="s" name="IconName"/>
+    <property access="read" type="a(iiay)" name="IconPixmap"/>
+    <property access="read" type="s" name="OverlayIconName"/>
+    <property access="read" type="a(iiay)" name="OverlayIconPixmap"/>
+    <property access="read" type="s" name="AttentionIconName"/>
+    <property access="read" type="a(iiay)" name="AttentionIconPixmap"/>
+    <property access="read" type="s" name="AttentionMovieName"/>
+    <property access="read" type="(sa(iiay)ss)" name="ToolTip"/>
+    <method name="ProvideXdgActivationToken">
+      <arg direction="in" type="s" name="token"/>
+    </method>
+    <method name="ContextMenu">
+      <arg direction="in" type="i" name="x"/>
+      <arg direction="in" type="i" name="y"/>
+    </method>
+    <method name="Activate">
+      <arg direction="in" type="i" name="x"/>
+      <arg direction="in" type="i" name="y"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg direction="in" type="i" name="x"/>
+      <arg direction="in" type="i" name="y"/>
+    </method>
+    <method name="Scroll">
+      <arg direction="in" type="i" name="delta"/>
+      <arg direction="in" type="s" name="orientation"/>
+    </method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewMenu"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus">
+      <arg type="s" name="status"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+DBUSMENU_INTROSPECTION_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <signal name="ItemsPropertiesUpdated">
+      <arg type="a(ia{sv})" direction="out"/>
+      <arg type="a(ias)" direction="out"/>
+    </signal>
+    <signal name="LayoutUpdated">
+      <arg name="revision" type="u" direction="out"/>
+      <arg name="parentId" type="i" direction="out"/>
+    </signal>
+    <signal name="ItemActivationRequested">
+      <arg name="id" type="i" direction="out"/>
+      <arg name="timeStamp" type="u" direction="out"/>
+    </signal>
+    <method name="Event">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="eventId" type="s" direction="in"/>
+      <arg name="data" type="v" direction="in"/>
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="GetProperty">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="property" type="s" direction="in"/>
+      <arg type="v" direction="out"/>
+    </method>
+    <method name="GetLayout">
+      <arg name="parentId" type="i" direction="in"/>
+      <arg name="recursionDepth" type="i" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg type="u" direction="out"/>
+      <arg name="item" type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg name="id" type="i" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+
+MENU_ID_OPEN = 2
+MENU_ID_PALM_SMART = 11
+MENU_ID_PALM_STRICT = 12
+MENU_ID_BTN_ERASER = 21
+MENU_ID_BTN_UNDO = 22
+MENU_ID_BTN_SCREENSHOT = 23
+MENU_ID_BTN_DISABLED = 24
+MENU_ID_PAIR = 30
+MENU_ID_QUIT = 31
+
+
+def sni_status_for_state(state_key: str) -> str:
+    """Map OPD Pen state key to KDE StatusNotifierItem Status ('Active'/'Passive'/'NeedsAttention')."""
+    if state_key == "low":
+        return "NeedsAttention"
+    if state_key in ("connected", "charging", "full"):
+        return "Active"
+    return "Passive"
+
+
+def split_tooltip(tooltip: str) -> tuple[str, str]:
+    """Split multiline status string into ('OPD Pen', subtitle) for native KDE hover cards."""
+    lines = [ln.strip() for ln in tooltip.splitlines() if ln.strip()]
+    if not lines:
+        return "OPD Pen", ""
+    if lines[0].startswith("OPD Pen · "):
+        lines[0] = lines[0][len("OPD Pen · ") :]
+    elif lines[0] == "OPD Pen":
+        lines = lines[1:]
+    return "OPD Pen", " · ".join(lines)
+
+
+def build_dbusmenu_items(header: str, palm_mode: str, button_action: str) -> dict[int, dict[str, Any]]:
+    """Build node dictionary representing the OPD Pen com.canonical.dbusmenu tree."""
+    return {
+        0: {"props": {"children-display": GLib.Variant("s", "submenu")}, "children": [1, 2, 3, 10, 20, 4, 30, 31]},
+        1: {"props": {"label": GLib.Variant("s", header), "enabled": GLib.Variant("b", False)}, "children": []},
+        2: {"props": {"label": GLib.Variant("s", "打开 OPD Pen")}, "children": []},
+        3: {"props": {"type": GLib.Variant("s", "separator")}, "children": []},
+        10: {
+            "props": {"label": GLib.Variant("s", "防误触模式"), "children-display": GLib.Variant("s", "submenu")},
+            "children": [MENU_ID_PALM_SMART, MENU_ID_PALM_STRICT],
+        },
+        MENU_ID_PALM_SMART: {
+            "props": {
+                "label": GLib.Variant("s", "智能防误触 (推荐)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if palm_mode == "smart" else 0),
+            },
+            "children": [],
+        },
+        MENU_ID_PALM_STRICT: {
+            "props": {
+                "label": GLib.Variant("s", "严格防误触 (笔近屏禁触)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if palm_mode == "strict" else 0),
+            },
+            "children": [],
+        },
+        20: {
+            "props": {"label": GLib.Variant("s", "实体侧键动作"), "children-display": GLib.Variant("s", "submenu")},
+            "children": [MENU_ID_BTN_ERASER, MENU_ID_BTN_UNDO, MENU_ID_BTN_SCREENSHOT, MENU_ID_BTN_DISABLED],
+        },
+        MENU_ID_BTN_ERASER: {
+            "props": {
+                "label": GLib.Variant("s", "切换橡皮擦 (E)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if button_action == "key:e" else 0),
+            },
+            "children": [],
+        },
+        MENU_ID_BTN_UNDO: {
+            "props": {
+                "label": GLib.Variant("s", "撤销 (Ctrl+Z)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if button_action == "key:ctrl+z" else 0),
+            },
+            "children": [],
+        },
+        MENU_ID_BTN_SCREENSHOT: {
+            "props": {
+                "label": GLib.Variant("s", "区域截屏 (Spectacle)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if button_action == "cmd:spectacle -r" else 0),
+            },
+            "children": [],
+        },
+        MENU_ID_BTN_DISABLED: {
+            "props": {
+                "label": GLib.Variant("s", "仅屏蔽防误触 (无动作)"),
+                "toggle-type": GLib.Variant("s", "radio"),
+                "toggle-state": GLib.Variant("i", 1 if button_action == "disabled" else 0),
+            },
+            "children": [],
+        },
+        4: {"props": {"type": GLib.Variant("s", "separator")}, "children": []},
+        MENU_ID_PAIR: {"props": {"label": GLib.Variant("s", "唤醒并配对蓝牙")}, "children": []},
+        MENU_ID_QUIT: {"props": {"label": GLib.Variant("s", "退出托盘")}, "children": []},
+    }
+
+
+def build_dbusmenu_layout_variant(
+    items: dict[int, dict[str, Any]],
+    parent_id: int = 0,
+    depth: int = -1,
+    prop_names: list[str] | None = None,
+) -> GLib.Variant:
+    """Serialize a com.canonical.dbusmenu subtree into a GLib.Variant('(ia{sv}av)')."""
+    node = items.get(parent_id, {"props": {}, "children": []})
+    raw_props: dict[str, GLib.Variant] = node.get("props", {})
+    if prop_names:
+        props = {k: v for k, v in raw_props.items() if k in prop_names}
+    else:
+        props = dict(raw_props)
+    child_vars: list[GLib.Variant] = []
+    if depth != 0:
+        next_depth = depth - 1 if depth > 0 else -1
+        for cid in node.get("children", []):
+            child_vars.append(build_dbusmenu_layout_variant(items, cid, next_depth, prop_names))
+    return GLib.Variant("(ia{sv}av)", (int(parent_id), props, child_vars))
+
+
+class StylusBusBridge(QtCore.QObject):
+    """Bridge system D-Bus signals and optional native KDE SNI/DBusMenu onto Qt signals."""
+
+    buttonEvent = QtCore.Signal(str, str, str)
+    stateHintChanged = QtCore.Signal()
+    trayActivated = QtCore.Signal(str)
+    trayMenuClicked = QtCore.Signal(int)
+
+    def __init__(self, parent: QtCore.QObject | None = None, enable_sni: bool = False):
+        super().__init__(parent)
+        self._enable_sni = enable_sni
+        self._loop: GLib.MainLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._sys_bus: Gio.DBusConnection | None = None
+        self._sub_id = 0
+
+        self._ses_bus: Gio.DBusConnection | None = None
+        self._sni_reg_id = 0
+        self._menu_reg_id = 0
+        self._watcher_watch_id = 0
+        self._xdg_token = ""
+        self._sni_icon = "opd-pen-disconnected-symbolic"
+        self._sni_status = "Passive"
+        self._sni_tooltip = "OPD Pen · 服务加载中..."
+        self._menu_header = "OPD Pen · 加载中..."
+        self._menu_palm = "smart"
+        self._menu_btn = "key:e"
+        self._menu_rev = 1
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="stylus-dbus-bridge", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._loop is not None:
+            try:
+                GLib.idle_add(self._loop.quit)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+
+    def update_sni(
+        self,
+        icon_name: str,
+        sni_status: str,
+        tooltip: str,
+        header: str,
+        palm_mode: str,
+        button_action: str,
+    ) -> None:
+        if not self._enable_sni:
+            return
+
+        def _apply() -> bool:
+            if not self._ses_bus or not self._sni_reg_id:
+                self._sni_icon = icon_name
+                self._sni_status = sni_status
+                self._sni_tooltip = tooltip
+                self._menu_header = header
+                self._menu_palm = palm_mode
+                self._menu_btn = button_action
+                return GLib.SOURCE_REMOVE
+
+            icon_changed = icon_name != self._sni_icon
+            status_changed = sni_status != self._sni_status
+            tip_changed = tooltip != self._sni_tooltip or icon_changed
+            menu_changed = (
+                header != self._menu_header
+                or palm_mode != self._menu_palm
+                or button_action != self._menu_btn
+            )
+
+            self._sni_icon = icon_name
+            self._sni_status = sni_status
+            self._sni_tooltip = tooltip
+            self._menu_header = header
+            self._menu_palm = palm_mode
+            self._menu_btn = button_action
+
+            try:
+                if icon_changed:
+                    self._ses_bus.emit_signal(None, SNI_OBJ_PATH, SNI_IFACE, "NewIcon", None)
+                if tip_changed:
+                    self._ses_bus.emit_signal(None, SNI_OBJ_PATH, SNI_IFACE, "NewToolTip", None)
+                if status_changed:
+                    self._ses_bus.emit_signal(
+                        None, SNI_OBJ_PATH, SNI_IFACE, "NewStatus", GLib.Variant("(s)", (sni_status,))
+                    )
+                if menu_changed and self._menu_reg_id:
+                    self._menu_rev += 1
+                    self._ses_bus.emit_signal(
+                        None,
+                        DBUSMENU_OBJ_PATH,
+                        DBUSMENU_IFACE,
+                        "LayoutUpdated",
+                        GLib.Variant("(ui)", (self._menu_rev, 0)),
+                    )
+            except GLib.Error:
+                pass
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(_apply)
+
+    def _run(self) -> None:
+        try:
+            self._sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self._loop = GLib.MainLoop()
+            self._sub_id = self._sys_bus.signal_subscribe(
+                STYLUS_BUS,
+                STYLUS_IFACE,
+                None,
+                STYLUS_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_dbus_signal,
+            )
+            if self._enable_sni:
+                self._setup_session_sni()
+            self._loop.run()
+        except Exception:
+            pass
+        finally:
+            if self._ses_bus:
+                if self._watcher_watch_id:
+                    try:
+                        Gio.bus_unwatch_name(self._watcher_watch_id)
+                    except Exception:
+                        pass
+                    self._watcher_watch_id = 0
+                if self._sni_reg_id:
+                    try:
+                        self._ses_bus.unregister_object(self._sni_reg_id)
+                    except Exception:
+                        pass
+                    self._sni_reg_id = 0
+                if self._menu_reg_id:
+                    try:
+                        self._ses_bus.unregister_object(self._menu_reg_id)
+                    except Exception:
+                        pass
+                    self._menu_reg_id = 0
+            if self._sys_bus and self._sub_id:
+                try:
+                    self._sys_bus.signal_unsubscribe(self._sub_id)
+                except Exception:
+                    pass
+                self._sub_id = 0
+
+    def _setup_session_sni(self) -> None:
+        self._ses_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        sni_node = Gio.DBusNodeInfo.new_for_xml(SNI_INTROSPECTION_XML)
+        self._sni_reg_id = self._ses_bus.register_object(
+            SNI_OBJ_PATH,
+            sni_node.interfaces[0],
+            self._on_sni_call,
+            self._on_sni_get_prop,
+            None,
+        )
+        menu_node = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_INTROSPECTION_XML)
+        self._menu_reg_id = self._ses_bus.register_object(
+            DBUSMENU_OBJ_PATH,
+            menu_node.interfaces[0],
+            self._on_menu_call,
+            self._on_menu_get_prop,
+            None,
+        )
+        self._watcher_watch_id = Gio.bus_watch_name_on_connection(
+            self._ses_bus,
+            SNI_WATCHER_BUS,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_sni_watcher_appeared,
+            None,
+        )
+
+    def _on_sni_watcher_appeared(self, bus: Gio.DBusConnection, _name: str, owner: str) -> None:
+        if not owner:
+            return
+        try:
+            bus.call(
+                owner,
+                SNI_WATCHER_PATH,
+                SNI_WATCHER_IFACE,
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (SNI_OBJ_PATH,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+                None,
+            )
+        except GLib.Error:
+            pass
+
+    def _on_sni_get_prop(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        prop: str,
+    ) -> GLib.Variant | None:
+        if prop == "Category":
+            return GLib.Variant("s", "Hardware")
+        if prop in ("Id", "Title"):
+            return GLib.Variant("s", "OPD Pen")
+        if prop == "Status":
+            return GLib.Variant("s", self._sni_status)
+        if prop == "WindowId":
+            return GLib.Variant("i", 0)
+        if prop in ("IconThemePath", "OverlayIconName", "AttentionMovieName"):
+            return GLib.Variant("s", "")
+        if prop == "Menu":
+            return GLib.Variant("o", DBUSMENU_OBJ_PATH)
+        if prop == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if prop == "IconName":
+            return GLib.Variant("s", self._sni_icon)
+        if prop == "AttentionIconName":
+            return GLib.Variant("s", "opd-pen-low-symbolic")
+        if prop in ("IconPixmap", "OverlayIconPixmap", "AttentionIconPixmap"):
+            return GLib.Variant("a(iiay)", [])
+        if prop == "ToolTip":
+            title, sub = split_tooltip(self._sni_tooltip)
+            return GLib.Variant("(sa(iiay)ss)", (self._sni_icon, [], title, sub))
+        return None
+
+    def _on_sni_call(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        method: str,
+        params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        if method == "ProvideXdgActivationToken":
+            token, = params.unpack()
+            self._xdg_token = str(token)
+        elif method == "Activate":
+            tok = self._xdg_token
+            self._xdg_token = ""
+            self.trayActivated.emit(tok)
+        invocation.return_value(None)
+
+    def _on_menu_get_prop(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        prop: str,
+    ) -> GLib.Variant | None:
+        if prop == "Version":
+            return GLib.Variant("u", 3)
+        if prop == "Status":
+            return GLib.Variant("s", "normal")
+        return None
+
+    def _on_menu_call(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        method: str,
+        params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        items = build_dbusmenu_items(self._menu_header, self._menu_palm, self._menu_btn)
+        if method == "GetLayout":
+            parent_id, depth, prop_names = params.unpack()
+            layout_var = build_dbusmenu_layout_variant(items, int(parent_id), int(depth), list(prop_names))
+            reply = GLib.Variant.new_tuple(GLib.Variant.new_uint32(self._menu_rev), layout_var)
+            invocation.return_value(reply)
+        elif method == "GetGroupProperties":
+            ids, prop_names = params.unpack()
+            res: list[tuple[int, dict[str, GLib.Variant]]] = []
+            want = set(prop_names)
+            for item_id in ids:
+                if item_id in items:
+                    raw = items[item_id]["props"]
+                    props = {k: v for k, v in raw.items() if not want or k in want}
+                    res.append((int(item_id), props))
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (res,)))
+        elif method == "GetProperty":
+            item_id, prop = params.unpack()
+            val = items.get(int(item_id), {}).get("props", {}).get(prop)
+            invocation.return_value(GLib.Variant("(v)", (val or GLib.Variant("s", ""),)))
+        elif method == "AboutToShow":
+            invocation.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "Event":
+            item_id, event_id, _data, _ts = params.unpack()
+            if event_id == "clicked":
+                self.trayMenuClicked.emit(int(item_id))
+            invocation.return_value(None)
+        else:
+            invocation.return_value(None)
+
+    def _on_dbus_signal(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        member: str,
+        params: GLib.Variant,
+    ) -> None:
+        if member == "ButtonEvent":
+            try:
+                btn, act, binding = params.unpack()
+                self.buttonEvent.emit(str(btn), str(act), str(binding))
+            except Exception:
+                pass
+        elif member in ("DockedChanged", "BatteryChanged", "ConnectionChanged", "Mislocated"):
+            self.stateHintChanged.emit()
+
+    @staticmethod
+    def call_daemon(method: str, args: GLib.Variant | None = None, reply_type: str = "(bs)") -> Any:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        res = bus.call_sync(
+            STYLUS_BUS,
+            STYLUS_PATH,
+            STYLUS_IFACE,
+            method,
+            args,
+            GLib.VariantType(reply_type),
+            Gio.DBusCallFlags.NONE,
+            4000,
+            None,
+        )
+        return res.unpack()
+
+    @staticmethod
+    def get_kwin_pressure_curve() -> str:
+        try:
+            ses = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            names, = ses.call_sync(
+                KWIN_BUS,
+                KWIN_INPUT_PATH,
+                DBUS_PROPS,
+                "Get",
+                GLib.Variant("(ss)", (KWIN_MGR_IFACE, "devicesSysNames")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            ).unpack()
+            for sysname in names:
+                p = f"{KWIN_INPUT_PATH}/{sysname}"
+                props, = ses.call_sync(
+                    KWIN_BUS,
+                    p,
+                    DBUS_PROPS,
+                    "GetAll",
+                    GLib.Variant("(s)", (KWIN_DEV_IFACE,)),
+                    GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                ).unpack()
+                if props.get("name") == "NVTCapacitivePen" or props.get("tabletTool"):
+                    return str(props.get("pressureCurve", ""))
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def set_kwin_pressure_curve(curve: str) -> bool:
+        ok = False
+        try:
+            ses = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            names, = ses.call_sync(
+                KWIN_BUS,
+                KWIN_INPUT_PATH,
+                DBUS_PROPS,
+                "Get",
+                GLib.Variant("(ss)", (KWIN_MGR_IFACE, "devicesSysNames")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            ).unpack()
+            for sysname in names:
+                p = f"{KWIN_INPUT_PATH}/{sysname}"
+                props, = ses.call_sync(
+                    KWIN_BUS,
+                    p,
+                    DBUS_PROPS,
+                    "GetAll",
+                    GLib.Variant("(s)", (KWIN_DEV_IFACE,)),
+                    GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                ).unpack()
+                if props.get("name") == "NVTCapacitivePen" or props.get("tabletTool"):
+                    ses.call_sync(
+                        KWIN_BUS,
+                        p,
+                        DBUS_PROPS,
+                        "Set",
+                        GLib.Variant("(ssv)", (KWIN_DEV_IFACE, "pressureCurve", GLib.Variant("s", curve))),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        2000,
+                        None,
+                    )
+                    ok = True
+                    break
+        except Exception:
+            pass
+
+        rc_path = Path.home() / ".config/kcminputrc"
+        section_hdr = "[Libinput][0][0][NVTCapacitivePen]"
+        lines = rc_path.read_text().splitlines() if rc_path.exists() else []
+        out: list[str] = []
+        in_sec = False
+        found_sec = False
+        wrote_key = False
+        for line in lines:
+            st = line.strip()
+            if st.startswith("["):
+                if in_sec and not wrote_key:
+                    out.append(f"PressureCurve={curve}")
+                    wrote_key = True
+                in_sec = st == section_hdr
+                if in_sec:
+                    found_sec = True
+                out.append(line)
+            elif in_sec and st.startswith("PressureCurve="):
+                out.append(f"PressureCurve={curve}")
+                wrote_key = True
+            else:
+                out.append(line)
+        if in_sec and not wrote_key:
+            out.append(f"PressureCurve={curve}")
+        if not found_sec:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(section_hdr)
+            out.append(f"PressureCurve={curve}")
+        try:
+            rc_path.parent.mkdir(parents=True, exist_ok=True)
+            rc_path.write_text("\n".join(out) + "\n")
+            ok = True
+        except OSError:
+            pass
+        return ok
+
+
+class StylusCanvasWidget(QtWidgets.QWidget):
+    """Interactive drawing & hover sensor canvas capturing high-rate QTabletEvent data."""
+
+    telemetryUpdated = QtCore.Signal(dict)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None):
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TabletTracking, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(460, 290)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+
+        self._segments: list[tuple[QtCore.QPointF, QtCore.QPointF, float, QtGui.QColor]] = []
+        self._last_pt: QtCore.QPointF | None = None
+        self._pen_down = False
+        self._hover_pt: QtCore.QPointF | None = None
+        self._last_tilt = (0.0, 0.0)
+        self._last_pressure = 0.0
+        self._color_mode = "ink"
+        self._event_times: deque[float] = deque(maxlen=128)
+        self._mouse_down = False
+        self._last_mouse_pt: QtCore.QPointF | None = None
+
+    def set_color_mode(self, mode: str) -> None:
+        self._color_mode = mode
+
+    def clear_canvas(self) -> None:
+        self._segments.clear()
+        self._last_pt = None
+        self.update()
+
+    def _stroke_color(self, pressure: float) -> QtGui.QColor:
+        if self._color_mode == "blue":
+            return QtGui.QColor("#2b7de9")
+        if self._color_mode == "red":
+            return QtGui.QColor("#d9483b")
+        if self._color_mode == "heat":
+            # Smooth cyan -> amber -> crimson by pressure
+            if pressure < 0.5:
+                t = pressure * 2.0
+                return QtGui.QColor(int(30 + 215 * t), int(170 - 10 * t), int(230 - 190 * t))
+            t = (pressure - 0.5) * 2.0
+            return QtGui.QColor(245, int(160 - 125 * t), int(40 - 10 * t))
+        return self.palette().color(QtGui.QPalette.ColorRole.Text)
+
+    def _compute_hz(self) -> float:
+        now = time.monotonic()
+        self._event_times.append(now)
+        while self._event_times and (now - self._event_times[0]) > 0.6:
+            self._event_times.popleft()
+        if len(self._event_times) < 2:
+            return 0.0
+        span = self._event_times[-1] - self._event_times[0]
+        if span <= 1e-4:
+            return 0.0
+        return (len(self._event_times) - 1) / span
+
+    def tabletEvent(self, event: QtGui.QTabletEvent) -> None:
+        ev_type = event.type()
+        pos = event.position()
+        pressure = max(0.0, min(1.0, float(event.pressure())))
+        tx = float(event.xTilt())
+        ty = float(event.yTilt())
+        btns = event.buttons()
+        left_touch = bool(btns & QtCore.Qt.MouseButton.LeftButton) or pressure > 0.0
+        btn1 = bool(btns & QtCore.Qt.MouseButton.RightButton)
+        btn2 = bool(btns & QtCore.Qt.MouseButton.MiddleButton)
+
+        if ev_type == QtCore.QEvent.Type.TabletPress:
+            self._pen_down = True
+            self._last_pt = pos
+        elif ev_type == QtCore.QEvent.Type.TabletMove:
+            if (self._pen_down or left_touch) and pressure > 0.0:
+                if self._last_pt is not None:
+                    self._segments.append((self._last_pt, pos, pressure, self._stroke_color(pressure)))
+                self._last_pt = pos
+                self._pen_down = True
+            else:
+                self._last_pt = None
+                self._pen_down = False
+        elif ev_type == QtCore.QEvent.Type.TabletRelease:
+            self._pen_down = False
+            self._last_pt = None
+
+        self._hover_pt = pos
+        self._last_tilt = (tx, ty)
+        self._last_pressure = pressure
+        hz = self._compute_hz()
+
+        w = max(1, self.width())
+        h = max(1, self.height())
+        nx = max(0.0, min(1.0, pos.x() / w))
+        ny = max(0.0, min(1.0, pos.y() / h))
+
+        self.telemetryUpdated.emit(
+            {
+                "source": "pen",
+                "x": round(pos.x(), 1),
+                "y": round(pos.y(), 1),
+                "norm_x": nx,
+                "norm_y": ny,
+                "raw_x_est": int(nx * RAW_DIGITIZER_X_MAX),
+                "raw_y_est": int(ny * RAW_DIGITIZER_Y_MAX),
+                "pressure": pressure,
+                "pressure_lvl": int(round(pressure * MAX_PRESSURE_LEVELS)),
+                "tilt_x": tx,
+                "tilt_y": ty,
+                "touching": self._pen_down or left_touch,
+                "hovering": True,
+                "btn1": btn1,
+                "btn2": btn2,
+                "hz": hz,
+            }
+        )
+        event.accept()
+        self.update()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.source() == QtCore.Qt.MouseEventSource.MouseEventNotSynthesized:
+            self._mouse_down = True
+            self._last_mouse_pt = event.position()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._mouse_down and self._last_mouse_pt is not None:
+            pos = event.position()
+            self._segments.append((self._last_mouse_pt, pos, 0.35, self._stroke_color(0.35)))
+            self._last_mouse_pt = pos
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        self._mouse_down = False
+        self._last_mouse_pt = None
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hover_pt = None
+        self._pen_down = False
+        self.telemetryUpdated.emit(
+            {
+                "source": "pen",
+                "x": 0.0,
+                "y": 0.0,
+                "norm_x": 0.0,
+                "norm_y": 0.0,
+                "raw_x_est": 0,
+                "raw_y_est": 0,
+                "pressure": 0.0,
+                "pressure_lvl": 0,
+                "tilt_x": 0.0,
+                "tilt_y": 0.0,
+                "touching": False,
+                "hovering": False,
+                "btn1": False,
+                "btn2": False,
+                "hz": 0.0,
+            }
+        )
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect()
+
+        bg = self.palette().color(QtGui.QPalette.ColorRole.Base)
+        grid = self.palette().color(QtGui.QPalette.ColorRole.Mid)
+        grid.setAlpha(45)
+        p.fillRect(rect, bg)
+
+        # Subtle reference grid
+        p.setPen(QtGui.QPen(grid, 1))
+        step = 32
+        for x in range(step, rect.width(), step):
+            p.drawLine(x, 0, x, rect.height())
+        for y in range(step, rect.height(), step):
+            p.drawLine(0, y, rect.width(), y)
+
+        # Border
+        border_col = self.palette().color(QtGui.QPalette.ColorRole.Mid)
+        p.setPen(QtGui.QPen(border_col, 1))
+        p.drawRect(rect.adjusted(0, 0, -1, -1))
+
+        if not self._segments:
+            hint_col = self.palette().color(QtGui.QPalette.ColorRole.PlaceholderText)
+            p.setPen(hint_col)
+            p.drawText(
+                rect,
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                "请在此区域用一加手写笔悬停或书写，实时测绘 16384 级压感、倾角与报点率",
+            )
+
+        for p1, p2, pres, col in self._segments:
+            width = 1.2 + pres * 11.0
+            pen = QtGui.QPen(col, width, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(p1, p2)
+
+        if self._hover_pt is not None:
+            ret_col = QtGui.QColor("#1e88e5" if not self._pen_down else "#e53935")
+            p.setPen(QtGui.QPen(ret_col, 1.5))
+            r = 8.0 + self._last_pressure * 14.0
+            p.drawEllipse(self._hover_pt, r, r)
+            tx, ty = self._last_tilt
+            if abs(tx) > 0.5 or abs(ty) > 0.5:
+                tip = QtCore.QPointF(self._hover_pt.x() + tx * 0.7, self._hover_pt.y() + ty * 0.7)
+                p.setPen(QtGui.QPen(QtGui.QColor("#fb8c00"), 2.0))
+                p.drawLine(self._hover_pt, tip)
+
+
+class PressureWaveWidget(QtWidgets.QWidget):
+    """Real-time rolling pressure waveform (0..16384)."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None):
+        super().__init__(parent)
+        self.setMinimumHeight(88)
+        self.setMaximumHeight(110)
+        self._samples: deque[float] = deque([0.0] * 140, maxlen=140)
+        self._peak = 0.0
+
+    def push_sample(self, pressure: float) -> None:
+        v = max(0.0, min(1.0, pressure))
+        self._samples.append(v)
+        if v > self._peak:
+            self._peak = v
+        self.update()
+
+    def reset_peak(self) -> None:
+        self._peak = 0.0
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect()
+        bg = self.palette().color(QtGui.QPalette.ColorRole.Base)
+        mid = self.palette().color(QtGui.QPalette.ColorRole.Mid)
+        p.fillRect(rect, bg)
+        p.setPen(QtGui.QPen(mid, 1))
+        p.drawRect(rect.adjusted(0, 0, -1, -1))
+
+        # Horizontal reference lines (25%, 50%, 75%)
+        ref_col = QtGui.QColor(mid)
+        ref_col.setAlpha(60)
+        p.setPen(QtGui.QPen(ref_col, 1, QtCore.Qt.PenStyle.DashLine))
+        for frac in (0.25, 0.5, 0.75):
+            y = int(rect.height() * (1.0 - frac))
+            p.drawLine(1, y, rect.width() - 2, y)
+
+        if len(self._samples) >= 2:
+            path = QtGui.QPainterPath()
+            fill_path = QtGui.QPainterPath()
+            w = max(1, rect.width() - 4)
+            h = max(1, rect.height() - 6)
+            n = len(self._samples) - 1
+            for idx, val in enumerate(self._samples):
+                x = 2.0 + (idx / max(1, n)) * w
+                y = rect.height() - 3.0 - val * h
+                if idx == 0:
+                    path.moveTo(x, y)
+                    fill_path.moveTo(x, rect.height() - 3.0)
+                    fill_path.lineTo(x, y)
+                else:
+                    path.lineTo(x, y)
+                    fill_path.lineTo(x, y)
+            fill_path.lineTo(2.0 + w, rect.height() - 3.0)
+            fill_path.closeSubpath()
+
+            fill_col = QtGui.QColor("#1e88e5")
+            fill_col.setAlpha(55)
+            p.fillPath(fill_path, fill_col)
+            p.setPen(QtGui.QPen(QtGui.QColor("#1e88e5"), 2.0))
+            p.drawPath(path)
+
+        cur_lvl = int(round(self._samples[-1] * MAX_PRESSURE_LEVELS))
+        peak_lvl = int(round(self._peak * MAX_PRESSURE_LEVELS))
+        p.setPen(self.palette().color(QtGui.QPalette.ColorRole.Text))
+        p.drawText(
+            rect.adjusted(8, 4, -8, -4),
+            QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft,
+            f"压感波形  当前: {cur_lvl} / {MAX_PRESSURE_LEVELS}   峰值: {peak_lvl}",
+        )
+
+
+class TiltCompassWidget(QtWidgets.QWidget):
+    """Polar 2D tilt compass (-60..+60 degrees on X and Y)."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(116, 116)
+        self._tx = 0.0
+        self._ty = 0.0
+
+    def set_tilt(self, tx: float, ty: float) -> None:
+        self._tx = max(-60.0, min(60.0, tx))
+        self._ty = max(-60.0, min(60.0, ty))
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect()
+        center = QtCore.QPointF(rect.width() / 2.0, rect.height() / 2.0)
+        radius = min(rect.width(), rect.height()) / 2.0 - 8.0
+
+        mid = self.palette().color(QtGui.QPalette.ColorRole.Mid)
+        p.setPen(QtGui.QPen(mid, 1.2))
+        p.drawEllipse(center, radius, radius)
+        p.drawEllipse(center, radius * 0.5, radius * 0.5)
+        p.drawLine(int(center.x() - radius), int(center.y()), int(center.x() + radius), int(center.y()))
+        p.drawLine(int(center.x()), int(center.y() - radius), int(center.x()), int(center.y() + radius))
+
+        dx = (self._tx / 60.0) * radius
+        dy = (self._ty / 60.0) * radius
+        mag = math.hypot(dx, dy)
+        if mag > radius:
+            dx = dx * (radius / mag)
+            dy = dy * (radius / mag)
+        tip = QtCore.QPointF(center.x() + dx, center.y() + dy)
+
+        p.setPen(QtGui.QPen(QtGui.QColor("#fb8c00"), 2.5))
+        p.drawLine(center, tip)
+        p.setBrush(QtGui.QColor("#fb8c00"))
+        p.drawEllipse(tip, 4.5, 4.5)
+
+
+class PillLabel(QtWidgets.QLabel):
+    """Status pill indicator that highlights when active."""
+
+    def __init__(self, text: str, active_hex: str = "#2e7d32", parent: QtWidgets.QWidget | None = None):
+        super().__init__(text, parent)
+        self._active_hex = active_hex
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumHeight(26)
+        self.set_active(False)
+
+    def set_active(self, active: bool) -> None:
+        if active:
+            self.setStyleSheet(
+                f"QLabel {{ background: {self._active_hex}; color: white; border-radius: 5px; padding: 2px 8px; font-weight: 600; }}"
+            )
+        else:
+            self.setStyleSheet(
+                "QLabel { background: rgba(128,128,128,0.16); border: 1px solid rgba(128,128,128,0.35); border-radius: 5px; padding: 2px 8px; }"
+            )
+
+
+class StylusControlWindow(QtWidgets.QMainWindow):
+    """Main control panel and live telemetry window."""
+
+    windowVisibilityChanged = QtCore.Signal(bool)
+
+    def __init__(
+        self,
+        bridge: StylusBusBridge | None = None,
+        hide_on_close: bool = False,
+        own_bridge: bool | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("OPD Pen")
+        self.resize(1100, 690)
+
+        self._hide_on_close = hide_on_close
+        self._own_bridge = (bridge is None) if own_bridge is None else own_bridge
+        self.bridge = bridge or StylusBusBridge(self)
+        self.bridge.buttonEvent.connect(self._on_button_signal)
+        self.bridge.stateHintChanged.connect(self.refresh_status)
+
+        self._config_loaded = False
+        self._ble_btn_timer = QtCore.QTimer(self)
+        self._ble_btn_timer.setSingleShot(True)
+        self._ble_btn_timer.timeout.connect(lambda: self.pill_ble_btn.set_active(False))
+
+        self._poll_timer = QtCore.QTimer(self)
+        self._poll_timer.setInterval(1000)
+        self._poll_timer.timeout.connect(self.refresh_status)
+
+        self._build_ui()
+        if self._own_bridge:
+            self.bridge.start()
+        QtCore.QTimer.singleShot(50, self.refresh_status)
+        if not self._hide_on_close:
+            self._poll_timer.start()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
+        self.refresh_status()
+        self.windowVisibilityChanged.emit(True)
+        super().showEvent(event)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        if self._hide_on_close:
+            self._poll_timer.stop()
+        self.windowVisibilityChanged.emit(False)
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._hide_on_close:
+            event.ignore()
+            self.hide()
+            return
+        self._poll_timer.stop()
+        if self._own_bridge:
+            self.bridge.stop()
+        super().closeEvent(event)
+
+    def _build_ui(self) -> None:
+        central = QtWidgets.QWidget(self)
+        self.setCentralWidget(central)
+        root = QtWidgets.QHBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
+
+        # Left column: Canvas + Real-time telemetry
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(8)
+
+        tb = QtWidgets.QHBoxLayout()
+        tb.addWidget(QtWidgets.QLabel("<b>实时感应画布 (16384 级压感 / 倾角 / 报点率)</b>"))
+        tb.addStretch(1)
+        self.combo_ink = QtWidgets.QComboBox()
+        self.combo_ink.addItems(["默认墨迹", "压感热力图", "钴蓝", "朱红"])
+        self.combo_ink.currentIndexChanged.connect(self._on_ink_changed)
+        tb.addWidget(QtWidgets.QLabel("笔迹:"))
+        tb.addWidget(self.combo_ink)
+        btn_clear = QtWidgets.QPushButton("清空画布")
+        btn_clear.clicked.connect(self._clear_all_telemetry)
+        tb.addWidget(btn_clear)
+        left.addLayout(tb)
+
+        self.canvas = StylusCanvasWidget()
+        self.canvas.telemetryUpdated.connect(self._on_tablet_telemetry)
+        left.addWidget(self.canvas, 1)
+
+        self.wave = PressureWaveWidget()
+        left.addWidget(self.wave)
+
+        # Sensor readout + tilt compass row
+        sensor_box = QtWidgets.QGroupBox("全部触控笔硬件感应实时数据")
+        sensor_lay = QtWidgets.QHBoxLayout(sensor_box)
+        self.compass = TiltCompassWidget()
+        sensor_lay.addWidget(self.compass)
+
+        grid = QtWidgets.QGridLayout()
+        self.lbl_pos = QtWidgets.QLabel("坐标 (屏幕 / 原始): - / -")
+        self.lbl_pressure = QtWidgets.QLabel("压感: 0 / 16384 (0.0%)")
+        self.lbl_tilt = QtWidgets.QLabel("倾角 (X / Y / 合角): 0.0° / 0.0° / 0.0°")
+        self.lbl_hz = QtWidgets.QLabel("实时报点率: 0.0 Hz · 状态: 未在屏幕范围")
+        for lbl in (self.lbl_pos, self.lbl_pressure, self.lbl_tilt, self.lbl_hz):
+            lbl.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(self.lbl_pos, 0, 0, 1, 2)
+        grid.addWidget(self.lbl_pressure, 1, 0, 1, 2)
+        grid.addWidget(self.lbl_tilt, 2, 0, 1, 2)
+        grid.addWidget(self.lbl_hz, 3, 0, 1, 2)
+
+        pills_row = QtWidgets.QHBoxLayout()
+        self.pill_hover = PillLabel("笔尖悬停", "#00897b")
+        self.pill_touch = PillLabel("笔尖落笔", "#1e88e5")
+        self.pill_ble_btn = PillLabel("实体侧键 (BLE F21)", "#e65100")
+        for pl in (self.pill_hover, self.pill_touch, self.pill_ble_btn):
+            pills_row.addWidget(pl)
+        grid.addLayout(pills_row, 4, 0, 1, 2)
+        sensor_lay.addLayout(grid, 1)
+        left.addWidget(sensor_box)
+
+        root.addLayout(left, 3)
+
+        # Right column: Scrollable Hardware / Button / Tuning panels
+        right_scroll = QtWidgets.QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setMinimumWidth(380)
+        right_scroll.setMaximumWidth(450)
+        right_panel = QtWidgets.QWidget()
+        right = QtWidgets.QVBoxLayout(right_panel)
+        right.setSpacing(10)
+
+        # Card 1: Hardware & Wireless Coil & Bluetooth Status
+        hw_box = QtWidgets.QGroupBox("无线充线圈与蓝牙连接状态")
+        hw_form = QtWidgets.QFormLayout(hw_box)
+        self.lbl_dock = QtWidgets.QLabel("检测中...")
+        self.lbl_coil = QtWidgets.QLabel("- mV / - mA")
+        self.lbl_bt = QtWidgets.QLabel("-")
+        self.lbl_bat = QtWidgets.QLabel("-")
+        hw_form.addRow("磁吸状态:", self.lbl_dock)
+        hw_form.addRow("无线线圈:", self.lbl_coil)
+        hw_form.addRow("蓝牙状态:", self.lbl_bt)
+        hw_form.addRow("手写笔电量:", self.lbl_bat)
+
+        hw_btns = QtWidgets.QHBoxLayout()
+        btn_pair = QtWidgets.QPushButton("唤醒/配对蓝牙")
+        btn_pair.clicked.connect(self._on_pair_clicked)
+        btn_gatt = QtWidgets.QPushButton("查看 GATT 树")
+        btn_gatt.clicked.connect(self._on_gatt_clicked)
+        btn_kcm = QtWidgets.QPushButton("KDE 绘图板设置")
+        btn_kcm.clicked.connect(self._on_open_kcm)
+        hw_btns.addWidget(btn_pair)
+        hw_btns.addWidget(btn_gatt)
+        hw_btns.addWidget(btn_kcm)
+        hw_form.addRow(hw_btns)
+        right.addWidget(hw_box)
+
+        # Card 2: Custom Button Binding (OPN2405 Side Button via BLE KEY_F21)
+        btn_box = QtWidgets.QGroupBox("实体侧键自定义 (OPN2405 · BLE F21)")
+        btn_lay = QtWidgets.QVBoxLayout(btn_box)
+        self.lbl_hid = QtWidgets.QLabel("HID 状态: 查询中...")
+        btn_lay.addWidget(self.lbl_hid)
+
+        self.combo_btn_preset = QtWidgets.QComboBox()
+        for label, _val in BUTTON_PRESET_ITEMS:
+            self.combo_btn_preset.addItem(label)
+        self.combo_btn_preset.currentIndexChanged.connect(self._on_btn_preset_changed)
+        btn_lay.addWidget(self.combo_btn_preset)
+
+        self.edit_btn_custom = QtWidgets.QLineEdit()
+        self.edit_btn_custom.setPlaceholderText("例如 key:ctrl+z 或 cmd:spectacle -r")
+        btn_lay.addWidget(self.edit_btn_custom)
+
+        btn_act_row = QtWidgets.QHBoxLayout()
+        btn_apply_key = QtWidgets.QPushButton("应用按键指令")
+        btn_apply_key.clicked.connect(self._on_apply_button)
+        btn_test_key = QtWidgets.QPushButton("模拟测试一次")
+        btn_test_key.clicked.connect(self._on_test_button)
+        btn_act_row.addWidget(btn_apply_key)
+        btn_act_row.addWidget(btn_test_key)
+        btn_lay.addLayout(btn_act_row)
+
+        self.lbl_btn_log = QtWidgets.QLabel("触发记录: 暂无")
+        self.lbl_btn_log.setWordWrap(True)
+        btn_lay.addWidget(self.lbl_btn_log)
+        right.addWidget(btn_box)
+
+        # Card 3: Pressure, Palm Rejection & Firmware Tuning
+        tune_box = QtWidgets.QGroupBox("压感曲线、防误触与触控固件调节")
+        tune_form = QtWidgets.QFormLayout(tune_box)
+
+        self.combo_palm = QtWidgets.QComboBox()
+        self.combo_palm.addItem("智能防误触 (硬件手掌识别 + 悬停屏蔽触摸)", "smart")
+        self.combo_palm.addItem("严格防误触 (笔靠近即锁定所有手指触摸)", "strict")
+        tune_form.addRow("防误触模式:", self.combo_palm)
+
+        self.combo_curve = QtWidgets.QComboBox()
+        for key, desc, curve in PRESSURE_PRESETS:
+            self.combo_curve.addItem(f"{key} — {desc}", curve)
+        self.combo_curve.addItem("自定义曲线 (沿用/编辑)", "__custom__")
+        tune_form.addRow("压感曲线:", self.combo_curve)
+
+        self.edit_curve = QtWidgets.QLineEdit()
+        self.edit_curve.setPlaceholderText("0,0;0.25,0.55;0.6,0.85;1,1;")
+        tune_form.addRow("曲线控制点:", self.edit_curve)
+
+        self.chk_scan = QtWidgets.QCheckBox("开启 NT36536 主动笔扫描 (pen_scan)")
+        self.chk_scan.setChecked(True)
+        tune_form.addRow(self.chk_scan)
+
+        self.combo_mode = QtWidgets.QComboBox()
+        for desc, val in PEN_MODE_ITEMS:
+            self.combo_mode.addItem(desc, val)
+        tune_form.addRow("笔协议型号:", self.combo_mode)
+
+        self.spin_jitter = QtWidgets.QSpinBox()
+        self.spin_jitter.setRange(-1, 255)
+        self.spin_jitter.setSpecialValueText("固件默认 (-1)")
+        self.spin_touch_sens = QtWidgets.QSpinBox()
+        self.spin_touch_sens.setRange(-1, 255)
+        self.spin_touch_sens.setSpecialValueText("固件默认 (-1)")
+        self.spin_touch_smooth = QtWidgets.QSpinBox()
+        self.spin_touch_smooth.setRange(-1, 255)
+        self.spin_touch_smooth.setSpecialValueText("固件默认 (-1)")
+        tune_form.addRow("笔防抖 (jitter):", self.spin_jitter)
+        tune_form.addRow("触摸灵敏度:", self.spin_touch_sens)
+        tune_form.addRow("触摸平滑度:", self.spin_touch_smooth)
+
+        btn_apply_tune = QtWidgets.QPushButton("保存并应用以上手写配置")
+        btn_apply_tune.clicked.connect(self._on_apply_tuning)
+        tune_form.addRow(btn_apply_tune)
+        right.addWidget(tune_box)
+
+        right.addStretch(1)
+        right_scroll.setWidget(right_panel)
+        root.addWidget(right_scroll, 2)
+
+        self.statusBar().showMessage("就绪")
+
+    def _on_ink_changed(self, idx: int) -> None:
+        modes = ("ink", "heat", "blue", "red")
+        self.canvas.set_color_mode(modes[idx] if 0 <= idx < len(modes) else "ink")
+
+    def _clear_all_telemetry(self) -> None:
+        self.canvas.clear_canvas()
+        self.wave.reset_peak()
+
+    def _on_tablet_telemetry(self, data: dict[str, Any]) -> None:
+        p = float(data["pressure"])
+        lvl = int(data["pressure_lvl"])
+        tx = float(data["tilt_x"])
+        ty = float(data["tilt_y"])
+        tot_tilt = math.hypot(tx, ty)
+        self.lbl_pos.setText(
+            f"坐标 (画布 / 原始约算): ({data['x']}, {data['y']})  /  ({data['raw_x_est']}, {data['raw_y_est']})"
+        )
+        self.lbl_pressure.setText(f"压感: {lvl} / {MAX_PRESSURE_LEVELS} ({p * 100.0:.1f}%)")
+        self.lbl_tilt.setText(f"倾角 (X / Y / 合角): {tx:+.0f}° / {ty:+.0f}° / {tot_tilt:.1f}°")
+        hovering = bool(data.get("hovering"))
+        touching = bool(data.get("touching"))
+        if touching:
+            state_str = "落笔书写中"
+        elif hovering:
+            state_str = "悬停感应中"
+        else:
+            state_str = "未在屏幕范围"
+        extra_btns = []
+        if data.get("btn1"):
+            extra_btns.append("STYLUS")
+        if data.get("btn2"):
+            extra_btns.append("STYLUS2")
+        extra_s = f" · 触控侧键: {','.join(extra_btns)}" if extra_btns else ""
+        self.lbl_hz.setText(f"实时报点率: {data['hz']:.1f} Hz · 状态: {state_str}{extra_s}")
+
+        self.wave.push_sample(p)
+        self.compass.set_tilt(tx, ty)
+        self.pill_hover.set_active(hovering and not touching)
+        self.pill_touch.set_active(touching)
+
+    def _on_button_signal(self, button: str, action: str, binding: str) -> None:
+        self.pill_ble_btn.set_active(True)
+        self._ble_btn_timer.start(1200)
+        ts = time.strftime("%H:%M:%S")
+        self.lbl_btn_log.setText(f"最近触发 [{ts}]: {button} ({action}) -> {binding}")
+        self.refresh_status()
+
+    def refresh_status(self) -> None:
+        try:
+            raw, = self.bridge.call_daemon("GetStatus", None, "(s)")
+            st = json.loads(raw)
+        except Exception as exc:
+            self.lbl_dock.setText(f"无法连接 opd2413-stylus 服务: {exc}")
+            return
+
+        docked = bool(st.get("docked"))
+        charging = bool(st.get("charging"))
+        if docked:
+            dock_txt = "已吸附（正在充电）" if charging else "已吸附（已满 / 待机）"
+        else:
+            dock_txt = "未吸附"
+        if not st.get("charger_present"):
+            dock_txt = "未检测到 CPS8601"
+        self.lbl_dock.setText(f"{dock_txt}  (FW: {st.get('charger_fw') or 'N/A'})")
+
+        mv = st.get("tx_voltage_mv", -1)
+        ma = st.get("tx_current_ma", -1)
+        if mv >= 0 and ma >= 0:
+            watts = (mv * ma) / 1_000_000.0
+            self.lbl_coil.setText(f"{mv} mV / {ma} mA (约 {watts:.2f} W)")
+        else:
+            self.lbl_coil.setText("未激活 / 无笔吸附")
+
+        bt_conn = bool(st.get("bt_connected"))
+        bt_paired = bool(st.get("bt_paired"))
+        rssi = st.get("bt_rssi")
+        rssi_s = f" · RSSI {rssi} dBm" if isinstance(rssi, int) else ""
+        self.lbl_bt.setText(
+            f"{'已连接' if bt_conn else '未连接'} (已配对: {'是' if bt_paired else '否'}) · "
+            f"{st.get('bt_name') or 'OnePlus Pencil'} [{st.get('pen_address') or '未知'}]{rssi_s}"
+        )
+
+        bat = st.get("battery", -1)
+        src = st.get("battery_source", "none")
+        srcs = st.get("battery_sources", {})
+        bat_s = f"{bat}% (来源: {src})" if bat >= 0 else "未知"
+        self.lbl_bat.setText(f"{bat_s}  [BT:{srcs.get('bluetooth')} / 线圈:{srcs.get('coil')} / 屏幕:{srcs.get('digitizer')}]")
+
+        cfg = st.get("config", {})
+        hid_dev = st.get("hid_device") or "未连接"
+        grab_s = "已独占拦截防冲突" if st.get("hid_grabbed") else "未拦截"
+        self.lbl_hid.setText(
+            f"HID: {hid_dev} ({grab_s}) · 当前: {cfg.get('button_action', 'key:e')} · 计数: {st.get('button_count', 0)}"
+        )
+
+        if not self._config_loaded:
+            self._populate_controls(cfg)
+            self._config_loaded = True
+
+    def _populate_controls(self, cfg: dict[str, Any]) -> None:
+        binding = str(cfg.get("button_action", "key:e"))
+        matched_idx = -1
+        for i, (_lbl, val) in enumerate(BUTTON_PRESET_ITEMS):
+            if val == binding:
+                matched_idx = i
+                break
+        if matched_idx >= 0:
+            self.combo_btn_preset.setCurrentIndex(matched_idx)
+        elif binding.startswith("cmd:"):
+            self.combo_btn_preset.setCurrentIndex(len(BUTTON_PRESET_ITEMS) - 1)
+        else:
+            self.combo_btn_preset.setCurrentIndex(len(BUTTON_PRESET_ITEMS) - 2)
+        self.edit_btn_custom.setText(binding)
+
+        palm = str(cfg.get("palm_reject", "smart"))
+        p_idx = self.combo_palm.findData(palm)
+        if p_idx >= 0:
+            self.combo_palm.setCurrentIndex(p_idx)
+
+        self.chk_scan.setChecked(bool(cfg.get("pen_scan", True)))
+        m_idx = self.combo_mode.findData(str(cfg.get("pen_mode", "havon")))
+        if m_idx >= 0:
+            self.combo_mode.setCurrentIndex(m_idx)
+
+        self.spin_jitter.setValue(int(cfg.get("pen_jitter_level", -1)))
+        self.spin_touch_sens.setValue(int(cfg.get("touch_sensitive_level", -1)))
+        self.spin_touch_smooth.setValue(int(cfg.get("touch_smooth_level", -1)))
+
+        curve = self.bridge.get_kwin_pressure_curve() or "0,0;1,1;"
+        self.edit_curve.setText(curve)
+        c_idx = self.combo_curve.findData(curve)
+        self.combo_curve.setCurrentIndex(c_idx if c_idx >= 0 else self.combo_curve.count() - 1)
+
+    def _on_btn_preset_changed(self, idx: int) -> None:
+        if not (0 <= idx < len(BUTTON_PRESET_ITEMS)):
+            return
+        val = BUTTON_PRESET_ITEMS[idx][1]
+        if not val.startswith("__custom"):
+            self.edit_btn_custom.setText(val)
+
+    def _on_apply_button(self) -> None:
+        val = self.edit_btn_custom.text().strip()
+        try:
+            ok, msg = self.bridge.call_daemon("SetConfig", GLib.Variant("(ss)", ("button_action", val)))
+            self.statusBar().showMessage(f"按键配置: {msg}", 4000)
+            if not ok:
+                QtWidgets.QMessageBox.warning(self, "按键设置失败", msg)
+            self.refresh_status()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "D-Bus 调用失败", str(exc))
+
+    def _on_test_button(self) -> None:
+        try:
+            ok, msg = self.bridge.call_daemon("SimulateButton")
+            self.statusBar().showMessage(f"模拟按键: {msg} (ok={ok})", 4000)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "测试失败", str(exc))
+
+    def _on_apply_tuning(self) -> None:
+        updates = [
+            ("palm_reject", str(self.combo_palm.currentData())),
+            ("pen_scan", "true" if self.chk_scan.isChecked() else "false"),
+            ("pen_mode", str(self.combo_mode.currentData())),
+            ("pen_jitter_level", str(self.spin_jitter.value())),
+            ("touch_sensitive_level", str(self.spin_touch_sens.value())),
+            ("touch_smooth_level", str(self.spin_touch_smooth.value())),
+        ]
+        errors: list[str] = []
+        for k, v in updates:
+            try:
+                ok, msg = self.bridge.call_daemon("SetConfig", GLib.Variant("(ss)", (k, v)))
+                if not ok:
+                    errors.append(f"{k}: {msg}")
+            except Exception as exc:
+                errors.append(f"{k}: {exc}")
+
+        c_data = str(self.combo_curve.currentData())
+        curve = self.edit_curve.text().strip() if c_data == "__custom__" else c_data
+        if c_data != "__custom__":
+            self.edit_curve.setText(curve)
+        if curve:
+            self.bridge.set_kwin_pressure_curve(curve)
+
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "部分设置未成功", "\n".join(errors))
+        else:
+            self.statusBar().showMessage("手写笔手感、防误触与压感曲线已保存并生效", 4000)
+        self.refresh_status()
+
+    def _on_pair_clicked(self) -> None:
+        try:
+            _ok, msg = self.bridge.call_daemon("StartPairing")
+            self.statusBar().showMessage(f"蓝牙配对/唤醒已启动: {msg}", 5000)
+            self.refresh_status()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "蓝牙唤醒失败", str(exc))
+
+    def _on_gatt_clicked(self) -> None:
+        try:
+            raw, = self.bridge.call_daemon("DumpGatt", None, "(s)")
+            pretty = json.dumps(json.loads(raw), ensure_ascii=False, indent=2)
+        except Exception as exc:
+            pretty = f"获取 GATT 失败: {exc}"
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("OnePlus Pencil BLE GATT 服务树")
+        dlg.resize(620, 480)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        txt = QtWidgets.QPlainTextEdit(pretty)
+        txt.setReadOnly(True)
+        lay.addWidget(txt)
+        dlg.exec()
+
+    def _on_open_kcm(self) -> None:
+        subprocess.Popen(["systemsettings", "kcm_tablet"], start_new_session=True)
+
+
+def select_tray_state(status: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (icon_name, tooltip, state_key) from a stylus daemon status dict."""
+    docked = bool(status.get("docked"))
+    charging = bool(status.get("charging"))
+    bt_connected = bool(status.get("bt_connected"))
+    bat = int(status.get("battery", -1)) if status.get("battery") is not None else -1
+    mv = status.get("tx_voltage_mv", -1)
+    ma = status.get("tx_current_ma", -1)
+    cfg = status.get("config", {})
+    btn_binding = str(cfg.get("button_action", "key:e"))
+    bat_s = f"{bat}%" if 0 <= bat <= 100 else "未知"
+
+    if docked and charging:
+        power_s = ""
+        if isinstance(mv, int) and isinstance(ma, int) and mv >= 0 and ma >= 0:
+            power_s = f" · {(mv * ma) / 1_000_000.0:.2f} W"
+        tip = f"OPD Pen · 充电中 · 电量 {bat_s}{power_s}"
+        return "opd-pen-charging-symbolic", tip, "charging"
+
+    if docked and not charging:
+        tip = f"OPD Pen · 已吸附充满 · 电量 {bat_s}"
+        return "opd-pen-full-symbolic", tip, "full"
+
+    if bt_connected and 0 <= bat <= LOW_BATTERY_PCT:
+        tip = f"OPD Pen · 蓝牙已连接 · 电量低 ({bat}%)\n请吸附手写笔充电"
+        return "opd-pen-low-symbolic", tip, "low"
+
+    if bt_connected:
+        tip = f"OPD Pen · 蓝牙已连接 · 电量 {bat_s}\n侧键绑定: {btn_binding}"
+        return "opd-pen-connected-symbolic", tip, "connected"
+
+    return (
+        "opd-pen-disconnected-symbolic",
+        "OPD Pen · 蓝牙未连接（屏幕触控压感随时可用）",
+        "disconnected",
+    )
+
+
+def load_tray_icon(icon_name: str) -> QtGui.QIcon:
+    """Load symbolic tray icon from active theme, falling back to direct SVG paths."""
+    icon = QtGui.QIcon.fromTheme(icon_name)
+    if not icon.isNull():
+        return icon
+    for base in (SYSTEM_STATUS_ICON_DIR, LOCAL_STATUS_ICON_DIR):
+        svg_path = base / f"{icon_name}.svg"
+        if svg_path.is_file():
+            return QtGui.QIcon(str(svg_path))
+    return QtGui.QIcon.fromTheme("input-tablet")
+
+
+def single_instance_socket_path() -> Path:
+    """Return user runtime UNIX socket path for single-instance tray activation."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/opd-pen-{os.getuid()}"
+    return Path(runtime_dir) / "opd-pen.sock"
+
+
+class SingleInstanceChannel(QtCore.QObject):
+    """UNIX domain socket server for single-instance show/ping coordination."""
+
+    commandReceived = QtCore.Signal(str)
+
+    def __init__(self, sock_path: Path | None = None, parent: QtCore.QObject | None = None):
+        super().__init__(parent)
+        self.sock_path = sock_path or single_instance_socket_path()
+        self._srv: socket.socket | None = None
+        self._notifier: QtCore.QSocketNotifier | None = None
+
+    def try_notify_existing(self, command: str) -> bool:
+        if not self.sock_path.exists():
+            return False
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(0.25)
+        try:
+            cli.connect(str(self.sock_path))
+            cli.sendall(command.encode("utf-8"))
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                cli.close()
+            except OSError:
+                pass
+
+    def start_server(self) -> bool:
+        try:
+            self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(self.sock_path))
+            srv.listen(4)
+            srv.setblocking(False)
+        except OSError:
+            return False
+        self._srv = srv
+        self._notifier = QtCore.QSocketNotifier(srv.fileno(), QtCore.QSocketNotifier.Type.Read, self)
+        self._notifier.activated.connect(self._on_accept)
+        return True
+
+    def _on_accept(self) -> None:
+        if self._srv is None:
+            return
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.2)
+                data = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                if data:
+                    self.commandReceived.emit(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier = None
+        if self._srv is not None:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+            self._srv = None
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+class OpdPenTrayController(QtCore.QObject):
+    """Native KDE StatusNotifierItem tray controller supporting Active/Passive/NeedsAttention."""
+
+    def __init__(self, app: QtWidgets.QApplication, show_on_start: bool = False):
+        super().__init__(app)
+        self.app = app
+        self.bridge = StylusBusBridge(self, enable_sni=True)
+        self.window: StylusControlWindow | None = None
+
+        self.bridge.stateHintChanged.connect(self.refresh_status)
+        self.bridge.trayActivated.connect(self._on_activated)
+        self.bridge.trayMenuClicked.connect(self._on_menu_clicked)
+
+        self._poll_timer = QtCore.QTimer(self)
+        self._poll_timer.setInterval(12000)
+        self._poll_timer.timeout.connect(self.refresh_status)
+
+        self.bridge.start()
+        self._poll_timer.start()
+        QtCore.QTimer.singleShot(50, self.refresh_status)
+        if show_on_start:
+            QtCore.QTimer.singleShot(80, self.show_window)
+
+    def _ensure_window(self) -> StylusControlWindow:
+        if self.window is None:
+            self.window = StylusControlWindow(bridge=self.bridge, hide_on_close=True, own_bridge=False)
+            self.window.windowVisibilityChanged.connect(self._on_window_visibility)
+        return self.window
+
+    def show_window(self) -> None:
+        win = self._ensure_window()
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_activated(self, xdg_token: str) -> None:
+        if xdg_token:
+            os.environ["XDG_ACTIVATION_TOKEN"] = xdg_token
+        if self.window is not None and self.window.isVisible() and self.window.isActiveWindow():
+            self.window.hide()
+        else:
+            self.show_window()
+
+    def _on_menu_clicked(self, item_id: int) -> None:
+        if item_id == MENU_ID_OPEN:
+            self.show_window()
+        elif item_id == MENU_ID_PALM_SMART:
+            self._set_daemon_cfg("palm_reject", "smart")
+        elif item_id == MENU_ID_PALM_STRICT:
+            self._set_daemon_cfg("palm_reject", "strict")
+        elif item_id == MENU_ID_BTN_ERASER:
+            self._set_daemon_cfg("button_action", "key:e")
+        elif item_id == MENU_ID_BTN_UNDO:
+            self._set_daemon_cfg("button_action", "key:ctrl+z")
+        elif item_id == MENU_ID_BTN_SCREENSHOT:
+            self._set_daemon_cfg("button_action", "cmd:spectacle -r")
+        elif item_id == MENU_ID_BTN_DISABLED:
+            self._set_daemon_cfg("button_action", "disabled")
+        elif item_id == MENU_ID_PAIR:
+            self._on_pair_triggered()
+        elif item_id == MENU_ID_QUIT:
+            self.shutdown()
+
+    def _on_window_visibility(self, visible: bool) -> None:
+        if visible:
+            self._poll_timer.setInterval(3000)
+        else:
+            self.refresh_status()
+
+    def _set_daemon_cfg(self, key: str, val: str) -> None:
+        try:
+            self.bridge.call_daemon("SetConfig", GLib.Variant("(ss)", (key, val)))
+            self.refresh_status()
+            if self.window is not None and self.window.isVisible():
+                self.window._config_loaded = False
+                self.window.refresh_status()
+        except Exception:
+            pass
+
+    def _on_pair_triggered(self) -> None:
+        try:
+            self.bridge.call_daemon("StartPairing")
+            self.refresh_status()
+        except Exception:
+            pass
+
+    def refresh_status(self) -> None:
+        try:
+            raw, = self.bridge.call_daemon("GetStatus", None, "(s)")
+            st = json.loads(raw)
+        except Exception:
+            self.bridge.update_sni(
+                "opd-pen-disconnected-symbolic",
+                "Passive",
+                "OPD Pen · 服务未就绪",
+                "OPD Pen · 服务未就绪",
+                "smart",
+                "key:e",
+            )
+            return
+
+        icon_name, tooltip, state_key = select_tray_state(st)
+        sni_status = sni_status_for_state(state_key)
+        cfg = st.get("config", {})
+        palm_val = str(cfg.get("palm_reject", "smart"))
+        btn_val = str(cfg.get("button_action", "key:e"))
+        header = tooltip.splitlines()[0]
+        self.bridge.update_sni(icon_name, sni_status, tooltip, header, palm_val, btn_val)
+
+        if self.window is None or not self.window.isVisible():
+            target_ms = 5000 if state_key == "charging" else 15000
+            if self._poll_timer.interval() != target_ms:
+                self._poll_timer.setInterval(target_ms)
+
+    def shutdown(self) -> None:
+        self._poll_timer.stop()
+        if self.window is not None:
+            self.window._hide_on_close = False
+            self.window.close()
+        self.bridge.stop()
+        self.app.quit()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="opd-pen", description="OPD Pen 手写笔控制与系统托盘")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tray", action="store_true", help="以后台系统托盘方式启动（默认隐藏主窗口）")
+    group.add_argument("--no-tray", action="store_true", help="仅打开独立控制窗口，不创建托盘图标")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    args = parse_args(argv)
+
+    channel = SingleInstanceChannel()
+    if not args.no_tray:
+        cmd = "PING" if args.tray else "SHOW"
+        if channel.try_notify_existing(cmd):
+            return 0
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("OPD Pen")
+    app.setDesktopFileName("opd-pen")
+    app.setWindowIcon(QtGui.QIcon.fromTheme("input-tablet"))
+
+    if args.no_tray:
+        win = StylusControlWindow()
+        win.show()
+        return app.exec()
+
+    app.setQuitOnLastWindowClosed(False)
+    channel.start_server()
+    ctrl = OpdPenTrayController(app, show_on_start=not args.tray)
+    channel.commandReceived.connect(lambda cmd: ctrl.show_window() if cmd == "SHOW" else None)
+    app.aboutToQuit.connect(channel.close)
+    try:
+        return app.exec()
+    finally:
+        channel.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

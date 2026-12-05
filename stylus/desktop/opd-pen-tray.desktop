@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OPD Pen Tray
+Name[zh_CN]=OPD Pen 托盘
+Comment=KDE system tray status indicator for OPD Pen
+Comment[zh_CN]=OPD Pen 手写笔连接与充电状态系统托盘
+Exec=/usr/bin/opd-pen --tray
+Icon=opd-pen-connected-symbolic
+Terminal=false
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel
+StartupNotify=false
