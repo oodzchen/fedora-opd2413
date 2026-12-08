@@ -88,6 +88,8 @@ public class NetShareService extends Service {
     private static final long BUSY_LOG_INTERVAL_MS = 10_000L;
     private static final int TCP_CONNECT_TIMEOUT_MS = 4_000;
     private static final int TCP_READ_TIMEOUT_MS = 16_000;
+    private static final long BYPASS_GUARD_INTERVAL_MS = 30_000L;
+    private static final long[] TCP_HOT_RECONNECT_DELAYS_MS = {150L, 400L, 800L, 1_200L};
     private static final long[] RECONNECT_DELAYS_MS = {3_000L, 8_000L, 16_000L, 30_000L};
 
     private static final Pattern SAFE_TOKEN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
@@ -148,6 +150,18 @@ public class NetShareService extends Service {
     private volatile OutputStreamWriter activeWriter = null;
     private String helperPath = "";
     private final Runnable stopBurstScanTask = this::stopBurstBleScan;
+    private final Runnable bypassEnsureImmediateTask = () -> runBypassEnsureAsync(true);
+    private final Runnable bypassEnsureDelayedTask = () -> runBypassEnsureAsync(true);
+    private final Runnable bypassGuardTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!p2pActive || !NetSharePrefs.isEnabled(NetShareService.this)) {
+                return;
+            }
+            runBypassEnsureAsync(true);
+            mainHandler.postDelayed(this, BYPASS_GUARD_INTERVAL_MS);
+        }
+    };
 
     private static final class PhysNet {
         String iface = "";
@@ -271,6 +285,55 @@ public class NetShareService extends Service {
         }
     };
 
+    private final ConnectivityManager.NetworkCallback vpnCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            if (p2pActive) {
+                scheduleBypassEnsure();
+            }
+        }
+
+        @Override
+        public void onLost(Network network) {
+            if (p2pActive) {
+                scheduleBypassEnsure();
+            }
+        }
+    };
+
+    private void scheduleBypassEnsure() {
+        mainHandler.removeCallbacks(bypassEnsureImmediateTask);
+        mainHandler.removeCallbacks(bypassEnsureDelayedTask);
+        mainHandler.post(bypassEnsureImmediateTask);
+        mainHandler.postDelayed(bypassEnsureDelayedTask, 1_500L);
+    }
+
+    private void runBypassEnsureAsync(boolean logIfChanged) {
+        if (!p2pActive) {
+            return;
+        }
+        helperExecutor.execute(() -> {
+            if (!p2pActive) {
+                return;
+            }
+            NetSharePrefs.HelperExecResult res = runHelper("ensure-top");
+            if (logIfChanged && res.code == 0 && res.output.contains("changed=1")) {
+                log("检测到代理/VPN 规则变动，已自动重固 P2P 独立通道规则");
+            }
+        });
+    }
+
+    private void startBypassGuard() {
+        mainHandler.removeCallbacks(bypassGuardTask);
+        mainHandler.postDelayed(bypassGuardTask, BYPASS_GUARD_INTERVAL_MS);
+    }
+
+    private void stopBypassGuard() {
+        mainHandler.removeCallbacks(bypassGuardTask);
+        mainHandler.removeCallbacks(bypassEnsureImmediateTask);
+        mainHandler.removeCallbacks(bypassEnsureDelayedTask);
+    }
+
     private PendingIntent getBleScanPendingIntent() {
         Intent i = new Intent(this, BleScanReceiver.class);
         i.setAction(NetSharePrefs.ACTION_BLE_MATCH);
@@ -367,6 +430,11 @@ public class NetShareService extends Service {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
             connManager.registerNetworkCallback(req, netCallback);
+            NetworkRequest vpnReq = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            connManager.registerNetworkCallback(vpnReq, vpnCallback);
             refreshAllPhysicalNets();
         }
         log("NetShareService 已创建");
@@ -451,6 +519,7 @@ public class NetShareService extends Service {
 
     @Override
     public void onDestroy() {
+        stopBypassGuard();
         cancelPendingReconnect();
         try {
             unregisterReceiver(btStateReceiver);
@@ -459,6 +528,10 @@ public class NetShareService extends Service {
         if (connManager != null) {
             try {
                 connManager.unregisterNetworkCallback(netCallback);
+            } catch (Exception ignored) {
+            }
+            try {
+                connManager.unregisterNetworkCallback(vpnCallback);
             } catch (Exception ignored) {
             }
         }
@@ -1367,12 +1440,19 @@ public class NetShareService extends Service {
         }
     }
 
-    /**
-     * Upgrade control channel from Bluetooth RFCOMM to P2P LAN TCP so BT jitter cannot kill Wi-Fi P2P.
-     * Throws on initial connect/auth failure (caller falls back to RFCOMM); returns true on clean stop.
-     */
-    private boolean upgradeAndRunTcpControl(
-            BluetoothSocket rfcommSock,
+    private static final class TcpControlLink {
+        final Socket sock;
+        final BufferedReader in;
+        final OutputStreamWriter out;
+
+        TcpControlLink(Socket sock, BufferedReader in, OutputStreamWriter out) {
+            this.sock = sock;
+            this.in = in;
+            this.out = out;
+        }
+    }
+
+    private TcpControlLink connectAndAuthTcpControl(
             String gw,
             int ctrlPort,
             String ctrlToken,
@@ -1386,9 +1466,11 @@ public class NetShareService extends Service {
         try {
             tcpSock.setTcpNoDelay(true);
             tcpSock.setKeepAlive(true);
-            try {
-                tcpSock.bind(new InetSocketAddress(InetAddress.getByName(ip), 0));
-            } catch (Exception ignored) {
+            if (ip != null && !ip.isEmpty()) {
+                try {
+                    tcpSock.bind(new InetSocketAddress(InetAddress.getByName(ip), 0));
+                } catch (Exception ignored) {
+                }
             }
             tcpSock.connect(new InetSocketAddress(gw, ctrlPort), TCP_CONNECT_TIMEOUT_MS);
             tcpSock.setSoTimeout(4_000);
@@ -1400,11 +1482,11 @@ public class NetShareService extends Service {
             JSONObject auth = new JSONObject();
             auth.put("event", "auth");
             auth.put("token", ctrlToken);
-            auth.put("ip", ip);
-            auth.put("upstream", outIf);
-            auth.put("v6_ll", v6Ll);
-            auth.put("v6_ip", v6Ip);
-            auth.put("v6_out", v6Out);
+            auth.put("ip", ip == null ? "" : ip);
+            auth.put("upstream", outIf == null ? "" : outIf);
+            auth.put("v6_ll", v6Ll == null ? "" : v6Ll);
+            auth.put("v6_ip", v6Ip == null ? "" : v6Ip);
+            auth.put("v6_out", v6Out == null ? "none" : v6Out);
             writeJsonLine(tcpOut, auth);
 
             String ackLine = tcpIn.readLine();
@@ -1417,9 +1499,37 @@ public class NetShareService extends Service {
             }
 
             tcpSock.setSoTimeout(TCP_READ_TIMEOUT_MS);
-            activeTcpSocket = tcpSock;
+            return new TcpControlLink(tcpSock, tcpIn, tcpOut);
+        } catch (Exception e) {
+            try {
+                tcpSock.close();
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Upgrade control channel from Bluetooth RFCOMM to P2P LAN TCP so BT jitter cannot kill Wi-Fi P2P.
+     * Supports transparent in-place hot-reconnect if Android SOCK_DESTROY drops the socket on VPN switch.
+     * Throws on initial connect/auth failure (caller falls back to RFCOMM); returns true on clean stop.
+     */
+    private boolean upgradeAndRunTcpControl(
+            BluetoothSocket rfcommSock,
+            String gw,
+            int ctrlPort,
+            String ctrlToken,
+            String ip,
+            String outIf,
+            String v6Ll,
+            String v6Ip,
+            String v6Out
+    ) throws Exception {
+        TcpControlLink link = connectAndAuthTcpControl(gw, ctrlPort, ctrlToken, ip, outIf, v6Ll, v6Ip, v6Out);
+        try {
+            activeTcpSocket = link.sock;
             tcpUpgraded = true;
-            activeWriter = tcpOut;
+            activeWriter = link.out;
             log("控制通道已升级至 P2P TCP (" + gw + ":" + ctrlPort + ")，解除蓝牙长连接依赖");
 
             if (activeSocket == rfcommSock) {
@@ -1432,18 +1542,81 @@ public class NetShareService extends Service {
                 }
             }
 
-            String line;
             while (true) {
+                String line = null;
+                boolean dropped = false;
                 try {
-                    line = tcpIn.readLine();
-                } catch (SocketTimeoutException timeout) {
-                    log("P2P TCP 心跳超时，准备重建会话");
-                    return false;
+                    line = link.in.readLine();
+                    if (line == null) {
+                        dropped = true;
+                    }
+                } catch (IOException ioe) {
+                    dropped = true;
                 }
-                if (line == null) {
-                    log("P2P TCP 控制通道已断开");
-                    return false;
+
+                if (dropped) {
+                    if (activeTcpSocket == link.sock) {
+                        activeTcpSocket = null;
+                    }
+                    if (activeWriter == link.out) {
+                        activeWriter = null;
+                    }
+                    try {
+                        link.sock.close();
+                    } catch (IOException ignored) {
+                    }
+                    if (userRequestedDisconnect || !p2pActive || !NetSharePrefs.isEnabled(this)) {
+                        return false;
+                    }
+                    log("P2P TCP 控制连接中断，尝试原地热重连以保持 Wi-Fi Direct 不断链...");
+                    try {
+                        NetSharePrefs.HelperExecResult er = helperExecutor.submit(() -> runHelper("ensure-top"))
+                                .get(4, TimeUnit.SECONDS);
+                        if (er.code == 0 && er.output.contains("changed=1")) {
+                            log("重连前已自动恢复 P2P 独立通道规则");
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    TcpControlLink reconnected = null;
+                    for (long delayMs : TCP_HOT_RECONNECT_DELAYS_MS) {
+                        if (userRequestedDisconnect || !p2pActive || !NetSharePrefs.isEnabled(this)) {
+                            return false;
+                        }
+                        try {
+                            Thread.sleep(delayMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                        if (userRequestedDisconnect || !p2pActive || !NetSharePrefs.isEnabled(this)) {
+                            return false;
+                        }
+                        try {
+                            reconnected = connectAndAuthTcpControl(
+                                    gw,
+                                    ctrlPort,
+                                    ctrlToken,
+                                    activeP2pIp.isEmpty() ? ip : activeP2pIp,
+                                    activeOutIf.isEmpty() ? outIf : activeOutIf,
+                                    activeV6Ll.isEmpty() ? v6Ll : activeV6Ll,
+                                    activeV6Ip.isEmpty() ? v6Ip : activeV6Ip,
+                                    activeV6OutIf.isEmpty() ? v6Out : activeV6OutIf
+                            );
+                            break;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (reconnected == null) {
+                        log("P2P TCP 原地热重连失败，准备重建会话");
+                        return false;
+                    }
+                    link = reconnected;
+                    activeTcpSocket = link.sock;
+                    activeWriter = link.out;
+                    log("P2P TCP 控制通道原地热重连成功，共享保持在线");
+                    continue;
                 }
+
                 String trimmed = line.trim();
                 if (trimmed.isEmpty()) {
                     continue;
@@ -1456,7 +1629,7 @@ public class NetShareService extends Service {
                 }
                 String cmd = obj.optString("cmd", "");
                 if ("ping".equals(cmd)) {
-                    sendPong(tcpOut);
+                    sendPong(link.out);
                 } else if ("transfer_offer".equals(cmd)) {
                     handleIncomingOffer(
                             obj.optString("id", ""),
@@ -1472,11 +1645,14 @@ public class NetShareService extends Service {
             }
         } finally {
             tcpUpgraded = false;
-            if (activeTcpSocket == tcpSock) {
+            if (activeTcpSocket == link.sock) {
                 activeTcpSocket = null;
             }
+            if (activeWriter == link.out) {
+                activeWriter = null;
+            }
             try {
-                tcpSock.close();
+                link.sock.close();
             } catch (IOException ignored) {
             }
         }
@@ -1675,6 +1851,7 @@ public class NetShareService extends Service {
                     reconnectAttempt = 0;
                     consecutiveP2pFails = 0;
                     cancelPendingReconnect();
+                    startBypassGuard();
 
                     if (wifiManager != null && wifiLock == null) {
                         try {
@@ -1766,6 +1943,7 @@ public class NetShareService extends Service {
             tcpUpgraded = false;
             lastBusyLogMs = 0L;
             p2pActive = false;
+            stopBypassGuard();
             activeP2pIp = "";
             activeOutIf = "";
             activeV6Ll = "";

@@ -284,8 +284,11 @@ class NetShareDaemonTests(unittest.TestCase):
                     while idle_add.call_count < 2 and time.monotonic() < deadline:
                         time.sleep(0.01)
 
-                # Closing TCP control channel DOES tear down the session
-                d._on_ctrl_disconnect_work(ctrl_sock_ref, "p2p control disconnected")
+                # Closing TCP control channel DOES tear down the session when STA is gone
+                with mock.patch.object(mod, "query_station_stats", return_value=("", 0, 0)), mock.patch.object(
+                    mod, "run_cmd", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+                ):
+                    d._on_ctrl_disconnect_work(ctrl_sock_ref, "p2p control disconnected")
                 d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
         finally:
             d._stop_ctrl_server()
@@ -552,6 +555,97 @@ class NetShareDaemonTests(unittest.TestCase):
         d._evaluate_state()
         self.assertEqual(d.wlp_down_streak, 1)
         d._begin_advertising.assert_called_once()
+
+    def test_ctrl_disconnect_grace_hot_reconnect(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "auto"
+        d.state = "connected"
+        d.peer_ip = "192.168.49.113"
+        d.session_token = "secret-token-hot"
+        d.ctrl_server_sock = None
+        d.ctrl_sock = None
+        d.ctrl_upgraded = False
+        d.ctrl_disconnect_grace_until = 0.0
+        d.last_ctrl_rx = 0.0
+        d.last_keepalive = 0.0
+        d.rfcomm_had_lease = False
+        d.rfcomm_sock = None
+        d.failed_freqs = {}
+        d._teardown_session = mock.Mock()
+
+        port = d._start_ctrl_server(bind_host="127.0.0.1", bind_port=0)
+        try:
+            with mock.patch.object(mod.GLib, "idle_add"), mock.patch.object(mod.GLib, "timeout_add") as timeout_add:
+                cli1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    cli1.settimeout(2.0)
+                    cli1.sendall(b'{"event":"auth","token":"secret-token-hot","ip":"192.168.49.113"}\n')
+                    self.assertIn('"auth_ok"', cli1.recv(1024).decode("utf-8"))
+                    first_sock = d.ctrl_sock
+                    self.assertIsNotNone(first_sock)
+                finally:
+                    cli1.close()
+
+                with mock.patch.object(mod, "query_station_stats", return_value=("573.5 MBit/s", 10, 20)):
+                    d._on_ctrl_disconnect_work(first_sock, "p2p control disconnected", immediate=False)
+
+                d._teardown_session.assert_not_called()
+                self.assertIsNone(d.ctrl_sock)
+                self.assertGreater(d.ctrl_disconnect_grace_until, 0.0)
+                self.assertTrue(timeout_add.called)
+
+                cli2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    cli2.settimeout(2.0)
+                    cli2.sendall(b'{"event":"auth","token":"secret-token-hot","ip":"192.168.49.113"}\n')
+                    self.assertIn('"auth_ok"', cli2.recv(1024).decode("utf-8"))
+                    self.assertIsNotNone(d.ctrl_sock)
+                    self.assertEqual(d.ctrl_disconnect_grace_until, 0.0)
+                    d._teardown_session.assert_not_called()
+                finally:
+                    cli2.close()
+        finally:
+            d._stop_ctrl_server()
+
+    def test_ctrl_disconnect_grace_expires(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "auto"
+        d.state = "connected"
+        d.ctrl_upgraded = True
+        d.ctrl_sock = None
+        d.ctrl_disconnect_grace_until = mod.time.monotonic() - 1.0
+        d._teardown_session = mock.Mock()
+
+        with mock.patch.object(mod.GLib, "timeout_add") as timeout_add:
+            d._check_ctrl_grace_work()
+
+        self.assertEqual(d.ctrl_disconnect_grace_until, 0.0)
+        d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
+        timeout_add.assert_called_once()
+
+    def test_ctrl_explicit_stop_request_tears_down_immediately(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "auto"
+        d.state = "connected"
+        d.ctrl_server_sock = mock.Mock()
+        sock = mock.Mock()
+        d.ctrl_sock = sock
+        d.ctrl_disconnect_grace_until = 0.0
+        d._teardown_session = mock.Mock()
+
+        with mock.patch.object(mod, "query_station_stats", return_value=("573.5 MBit/s", 10, 20)), mock.patch.object(
+            mod.GLib, "timeout_add"
+        ) as timeout_add:
+            d._on_ctrl_disconnect_work(sock, "phone requested stop", immediate=True)
+
+        d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
+        timeout_add.assert_called_once()
 
 
 if __name__ == "__main__":

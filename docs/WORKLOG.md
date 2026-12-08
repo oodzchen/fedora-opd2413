@@ -3162,3 +3162,26 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
 - **实机部署与真机验收（`2026-12-08 09:38–16:05`，`真机通过`）：**
   - 经用户确认后执行 `dnf --disablerepo='*' upgrade -y` 升级至 `opd2413-audio-0.1-13.noarch`（`rpm -V opd2413-audio` 零异常）并重启用户级 `wireplumber.service`（`active`）；实机复核 `wpctl settings` 生效 `linking.pause-playback = true`、`device.routes.mute-on-alsa-playback-removed = true`、`device.routes.mute-on-bluetooth-playback-removed = false`，`journalctl --user -u wireplumber` 零 Lua/配置/循环依赖报错，`bluetoothd` 仅重注册 `A2DPSource` 端点（`50-opd2413-bt-roles.conf` 角色隔离保持完整），`systemctl is-system-running = running`、`Enforcing` 零新增 AVC；
   - 用户使用 OPPO 无线耳机完成两轮连接/断开实测（`12:56–12:57` 与 `12:59–13:32`）：`wireplumber` 零脚本或策略报错，`Built-in Audio Speakers` 在断开后保持自动静音（`[MUTED]`），`opd-netshare` 不受影响，用户已确认提交并推送。
+
+
+### opd-netshare 手机端绕过 Clash / Tailscale 独立内核直通通道与 VPN 切换保活（`opd2413-netshare-0.1-19` + Android APK `0.1.20`，`真机通过`）
+
+- **问题现象与现网根因：**
+  1. **VPN 切换触发 `SOCK_DESTROY` 误杀控制连接**：`dumpsys netd` 取证证实手机端在 Clash（手动排除了 `local.opd2413.netshare`）与 Tailscale（`uidRanges` 覆盖共享应用 UID）之间切换或开启全局 VPN 时，Android `netd` 会直接向 `opd-netshare` 的 `:24130` TCP 控制套接字下发 `SOCK_DESTROY`，导致手机与平板双端立即拆除 `p2p0` Wi-Fi Direct 会话。
+  2. **Root 代理模块与规则优先级压制**：手机侧已安装 `box4KernelSU`（使用 `ip rule pref 2024`、`mangle PREROUTING`/`OUTPUT` 及 `nat PREROUTING` 无条件 UDP/53 重定向）；原 [helper.sh](../netshare/android/app/src/main/assets/helper.sh) 仅设 `pref 9996/9997` + `table main` 且将转发/NAT 挂于 `tetherctrl_*` 子链（排在代理链之后），同时 `switch` 阶段先删旧规则再重建存在约 100 ms 路由黑洞。
+  3. **Android Toybox `grep` 兼容缺陷（`0.1.19` 首次上机暴露，立即在 `0.1.20` 根治）**：初版规则检测使用 `grep -Eq '...\b'`，Android Toybox `grep` 因不支持 `\b` 向 `stderr` 输出 `bad regex`；因 Java 侧合并了 stderr 并将非 `"OK "` 开头输出判为 `p2p_failed`，导致建组后立即回退。
+- **实现改动与包构建：**
+  1. **手机 Root 路由与 Netfilter 置顶旁路（[helper.sh](../netshare/android/app/src/main/assets/helper.sh)）**：
+     - 策略路由升级至 **`pref 50`**（`to 192.168.49.0/24` 及平板单播 IPv6 地址）与 **`pref 51`**（`iif p2p0` 查物理出口路由），全部写入独立路由表 **`table 2413`**，并通过临时 `pref 52` 执行零黑洞原子切换（同时清理旧 `9996/9997`）；
+     - 全部规则检查改用纯 POSIX `sh` `case` 匹配，彻底移除 `grep`/正则依赖；
+     - 在 IPv4/IPv6 `mangle PREROUTING`/`OUTPUT`、`nat PREROUTING`/`OUTPUT`、`filter OUTPUT` 均把早期 `opdlink_*` `ACCEPT` 旁路链通过 `ensure_jump_top` 置顶至位置 `#1`（同时保留 `filter INPUT 1` 的 `opdlink_adb` 端口 5555 规则，IPv6 `nat` 仅在内核支持时挂接）；将 `opdlink_fwd`/`opdlink_nat`（及 IPv6 对应链）从 `tetherctrl_*` 提升至 `FORWARD 1` / `POSTROUTING 1`；新增零写快路径 `ensure-top` 子命令。
+  2. **手机服务 VPN 感知与原地热重连（[NetShareService.java](../netshare/android/app/src/main/java/local/opd2413/netshare/NetShareService.java)、[AndroidManifest.xml](../netshare/android/app/src/main/AndroidManifest.xml)）**：
+     - 新增 `TRANSPORT_VPN` 网络回调，在 VPN 启用/销毁/切换时以 0 ms + 1500 ms 防抖调用 `helper.sh ensure-top`，配合仅在 `p2pActive` 期间运行的 30 s 旁路巡检（兜底 Root 模式后启的 `box4` 等模块）；
+     - 重构 `upgradeAndRunTcpControl()` 为 `connectAndAuthTcpControl()`，控制连接非预期中断时先执行 `ensure-top`，再按 150/400/800/1200 ms 退避复用同一 `ctrlToken` 原地重连，不再因 `SOCK_DESTROY` 触发 `p2p0` 拆链；构建 `out/netshare/opd-netshare.apk`（`versionCode=20`，`0.1.20`，SHA-256 `0022cc5e243f999fa594385ca74bb701abebd017a1c0a7b8f361a642dd1c3ca8`）。
+  3. **平板守护进程 6 s 热重连宽限窗（[opd-netshare-daemon](../netshare/linux/opd-netshare-daemon)、[tests/netshare-daemon-test.py](../tests/netshare-daemon-test.py)）**：
+     - TCP 控制连接非显式 `stop_request` 断开且对端 STA 仍在 `p2p0` 关联态时，进入 `CTRL_RECONNECT_GRACE_SEC = 6.0` s 宽限窗，保留 `p2p0` AP、路由与 DHCP 会话；同 `session_token` 重新认证后平滑替换套接字并恢复心跳；构建 `out/rpmbuild/RPMS/noarch/opd2413-netshare-0.1-19.noarch.rpm`（SHA-256 `25005e8c751a81e839fcb5e7ecad772c7484b927fd57eea52ec8122c7553088c`）。
+- **离线验证与真机对抗验收（`2026-12-08`，`真机通过`）：**
+  1. **离线自测**：`helper.sh` 通过 `sh -n`、零 `\b` 检查及 POSIX `case` 匹配自测；`opd-netshare-daemon` 通过 `py_compile`；[tests/netshare-daemon-test.py](../tests/netshare-daemon-test.py) **19/19** 通过；[tests/netshare-transfer-test.py](../tests/netshare-transfer-test.py) **7/7** 通过。
+  2. **实机部署与规则核验**：平板已升级 `opd2413-netshare-0.1-19.noarch`，手机已装入 `0.1.20` APK；`p2p0` 成功在 `5220 MHz` 建成 IPv4/IPv6 双栈会话，`ip -4/-6 rule` 仅含 `pref 50/51`（查询 `table 2413` 与物理出口，无旧 `9996/9997`），全部 12 条 `opdlink_*` 旁路/转发/NAT 链均位于 `#1` 且 `opdlink_adb` 保持在 `filter INPUT 1`。
+  3. **模拟 `box4` TPROXY/DNS 劫持免疫与 `ensure-top`**：在手机侧注入置顶 `#1` 的纯计数 `TEST_BOX_PRE`（mangle/nat）、`TEST_BOX_OUT`（mangle）、`TEST_BOX_PRE6`（mangle）与 `ip -4 rule pref 2024` 后，第 1 次执行 `helper.sh ensure-top` 返回 `OK ensure-top changed=1` 并夺回全部 `#1` 顺位，第 2 次返回 `OK ensure-top changed=0`（零写快路径）；随后平板经 `p2p0` 跑完 IPv4 ICMP（`2/2`）、IPv4 HTTPS（直连外网返回）、直连 UDP/53 DNS（`rcode=0, an=3`）及 IPv6 ICMP（`2/2`），手机端 4 条 `TEST_BOX_*` 链命中严格为 **`0`** 包、手机 `tun0` 收发包数保持不变（`775/1084`），`opdlink_*` 各链实计对应流量，测试链与规则已完全清除（残留计数 `0`）。
+  4. **实机 `SOCK_DESTROY`（`ss -t -K`）控制连接热重连**：在平板持续 `ping -4 -I p2p0` 期间对手机 `:24130` 执行 `ss -t -K dport = :24130` 强杀控制套接字；手机日志显示立即启动原地热重连并由 `37157` 换用新临时源端口 `47445` 重建 `ESTAB`，平板 `opd-netshare` 日志记录进入 `6s` 宽限窗并在约 `1.4 s` 内输出 `P2P TCP control channel hot-reconnected (...); session preserved without Wi-Fi teardown`，期间 `ping` **7/7（`0%` 丢包）**、`p2p0` 未发生任何拆链；全局复核 `systemctl is-system-running = running`、`SELinux = Enforcing` 且 `ausearch -m avc -ts recent` 零新增 AVC。

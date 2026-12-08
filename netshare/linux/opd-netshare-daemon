@@ -59,6 +59,7 @@ METRIC_OVERRIDE_WIFI = 550
 CTRL_PORT = 24130
 CTRL_KEEPALIVE_INTERVAL_SEC = 6.0
 CTRL_RX_TIMEOUT_SEC = 18.0
+CTRL_RECONNECT_GRACE_SEC = 6.0
 ADV_REFRESH_INTERVAL_SEC = 40.0
 
 INTROSPECTION_XML = """
@@ -442,6 +443,7 @@ class NetShareDaemon:
         self.ctrl_sock: socket.socket | None = None
         self.ctrl_upgraded = False
         self.last_ctrl_rx = 0.0
+        self.ctrl_disconnect_grace_until = 0.0
         self.adv_started_at = 0.0
         self.adv_registered = False
         self.profile_registered = False
@@ -1328,6 +1330,7 @@ class NetShareDaemon:
             threading.Thread(target=self._handle_ctrl_client, args=(cli, peer_ip), daemon=True).start()
 
     def _handle_ctrl_client(self, sock: socket.socket, peer_addr: str) -> None:
+        explicit_stop = False
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -1365,11 +1368,13 @@ class NetShareDaemon:
                     log(f"Rejected P2P TCP control token from {peer_addr}")
                     return
                 prev_ctrl = getattr(self, "ctrl_sock", None)
+                was_upgraded = getattr(self, "ctrl_upgraded", False)
                 self.ctrl_sock = sock
                 self.ctrl_upgraded = True
                 now = time.monotonic()
                 self.last_ctrl_rx = now
                 self.last_keepalive = now
+                self.ctrl_disconnect_grace_until = 0.0
                 self.rfcomm_had_lease = True
             if prev_ctrl is not None and prev_ctrl is not sock:
                 try:
@@ -1378,7 +1383,10 @@ class NetShareDaemon:
                     pass
 
             sock.sendall(b'{"cmd":"auth_ok"}\n')
-            log(f"Control channel upgraded to P2P TCP ({peer_addr}); Bluetooth RFCOMM decoupled")
+            if was_upgraded:
+                log(f"P2P TCP control channel hot-reconnected ({peer_addr}); session preserved without Wi-Fi teardown")
+            else:
+                log(f"Control channel upgraded to P2P TCP ({peer_addr}); Bluetooth RFCOMM decoupled")
 
             ip_str = str(auth_msg.get("ip") or "")
             if ip_str.startswith("192.168.49."):
@@ -1387,6 +1395,7 @@ class NetShareDaemon:
                 v6_out = str(auth_msg.get("v6_out", "")) if ("v6_ll" in auth_msg or "v6_ip" in auth_msg or "v6_out" in auth_msg) else None
                 GLib.idle_add(self._on_dhcp_lease_cb, ip_str, v6_ll, v6_ip, v6_out)
 
+            explicit_stop = False
             sock.settimeout(2.0)
             while True:
                 with self.lock:
@@ -1409,7 +1418,8 @@ class NetShareDaemon:
                             continue
                         log(f"P2P TCP rx ({peer_addr}): {text}")
                         if evt == "stop_request":
-                            GLib.idle_add(self._on_ctrl_disconnect_cb, sock, "phone requested stop")
+                            explicit_stop = True
+                            GLib.idle_add(self._on_ctrl_disconnect_cb, sock, "phone requested stop", True)
                             return
                         if evt == "upstream_update" or (
                             msg.get("ip") and str(msg["ip"]).startswith("192.168.49.")
@@ -1437,20 +1447,65 @@ class NetShareDaemon:
                 sock.close()
             except OSError:
                 pass
-            GLib.idle_add(self._on_ctrl_disconnect_cb, sock, "p2p control disconnected")
+            if not explicit_stop:
+                GLib.idle_add(self._on_ctrl_disconnect_cb, sock, "p2p control disconnected", False)
 
-    def _on_ctrl_disconnect_cb(self, sock: socket.socket, reason: str) -> bool:
-        self._submit_worker(self._on_ctrl_disconnect_work, sock, reason)
+    def _on_ctrl_disconnect_cb(self, sock: socket.socket, reason: str, immediate: bool = False) -> bool:
+        self._submit_worker(self._on_ctrl_disconnect_work, sock, reason, immediate)
         return False
 
-    def _on_ctrl_disconnect_work(self, sock: socket.socket, reason: str) -> None:
+    def _on_ctrl_disconnect_work(self, sock: socket.socket, reason: str, immediate: bool = False) -> None:
         with self.lock:
             matched = getattr(self, "ctrl_sock", None) is sock
+            mode = self.mode
+            keep_bt = mode != "off"
+            has_server = getattr(self, "ctrl_server_sock", None) is not None
+            st = self.state
+            shutting_down = self.shutting_down
+        if not matched:
+            return
+        if not immediate and not shutting_down and st == "connected" and has_server:
+            bitrate, _, _ = query_station_stats()
+            has_sta = bool(bitrate)
+            if not has_sta:
+                res = run_cmd(["iw", "dev", AP_IFACE, "station", "dump"])
+                has_sta = "Station " in res.stdout
+            if has_sta:
+                with self.lock:
+                    if getattr(self, "ctrl_sock", None) is not sock:
+                        return
+                    self.ctrl_sock = None
+                    self.ctrl_disconnect_grace_until = time.monotonic() + CTRL_RECONNECT_GRACE_SEC
+                log(
+                    f"P2P control link dropped ({reason}) while STA still associated; "
+                    f"waiting up to {CTRL_RECONNECT_GRACE_SEC:.0f}s for hot-reconnect"
+                )
+                GLib.timeout_add(int(CTRL_RECONNECT_GRACE_SEC * 1000) + 250, self._check_ctrl_grace_cb)
+                return
+        log(f"P2P control link ended: {reason}")
+        self._teardown_session(send_stop=False, keep_bt_on=keep_bt)
+        GLib.timeout_add(1000, self._evaluate_state_cb)
+
+    def _check_ctrl_grace_cb(self) -> bool:
+        self._submit_worker(self._check_ctrl_grace_work)
+        return False
+
+    def _check_ctrl_grace_work(self) -> None:
+        with self.lock:
+            if self.shutting_down or self.state != "connected":
+                return
+            if not getattr(self, "ctrl_upgraded", False):
+                return
+            if getattr(self, "ctrl_sock", None) is not None:
+                return
+            grace_until = getattr(self, "ctrl_disconnect_grace_until", 0.0)
+            if grace_until <= 0.0 or time.monotonic() < grace_until:
+                return
+            self.ctrl_disconnect_grace_until = 0.0
             keep_bt = self.mode != "off"
-        if matched:
-            log(f"P2P control link ended: {reason}")
-            self._teardown_session(send_stop=False, keep_bt_on=keep_bt)
-            GLib.timeout_add(1000, self._evaluate_state_cb)
+        log("P2P control hot-reconnect grace expired; resetting session")
+        self._teardown_session(send_stop=False, keep_bt_on=keep_bt)
+        GLib.timeout_add(1000, self._evaluate_state_cb)
 
     def _close_rfcomm(self, send_stop: bool) -> None:
         with self.lock:
@@ -1506,6 +1561,7 @@ class NetShareDaemon:
             self.peer_mac = ""
             self.session_token = ""
             self.ctrl_upgraded = False
+            self.ctrl_disconnect_grace_until = 0.0
             if getattr(self, "mode", "auto") == "off" or getattr(self, "suspended", False):
                 self.transfer_hold_until = 0.0
         self._emit_status()
@@ -1616,6 +1672,7 @@ class NetShareDaemon:
                 self.peer_mac = mac
                 self.session_token = secrets.token_hex(16)
                 self.ctrl_upgraded = False
+                self.ctrl_disconnect_grace_until = 0.0
                 self.rfcomm_had_lease = False
                 self.ap_started_for_session = False
                 self.last_keepalive = time.monotonic()
@@ -2002,10 +2059,17 @@ class NetShareDaemon:
                 else:
                     self.station_missing_ticks += 1
                 ctrl_sock = getattr(self, "ctrl_sock", None)
-                ctrl_up = getattr(self, "ctrl_upgraded", False) and ctrl_sock is not None
+                ctrl_upgraded_flag = getattr(self, "ctrl_upgraded", False)
+                ctrl_up = ctrl_upgraded_flag and ctrl_sock is not None
+                grace_until = getattr(self, "ctrl_disconnect_grace_until", 0.0)
                 if self.station_missing_ticks >= 5:
                     need_teardown = True
                     teardown_reason = "Phone Wi-Fi P2P station vanished for 15s; resetting session"
+                elif ctrl_upgraded_flag and ctrl_sock is None and grace_until > 0.0 and now >= grace_until:
+                    self.ctrl_disconnect_grace_until = 0.0
+                    need_teardown = True
+                    teardown_stop = False
+                    teardown_reason = "P2P control hot-reconnect grace expired; resetting session"
                 elif ctrl_up and self.last_ctrl_rx > 0 and (now - self.last_ctrl_rx) >= CTRL_RX_TIMEOUT_SEC:
                     need_teardown = True
                     teardown_stop = False
@@ -2015,7 +2079,7 @@ class NetShareDaemon:
                     need_ping = True
                     ping_is_ctrl = True
                     ping_sock = ctrl_sock
-                elif not ctrl_up and self.rfcomm_sock is not None and (now - self.last_keepalive) >= 12.0:
+                elif not ctrl_upgraded_flag and self.rfcomm_sock is not None and (now - self.last_keepalive) >= 12.0:
                     self.last_keepalive = now
                     need_ping = True
                     ping_sock = self.rfcomm_sock
@@ -2027,9 +2091,11 @@ class NetShareDaemon:
                 try:
                     ping_sock.sendall(b'{"cmd":"ping"}\n')
                 except OSError:
-                    kind = "P2P TCP" if ping_is_ctrl else "RFCOMM"
-                    log(f"{kind} keepalive send failed; resetting session")
-                    self._teardown_session(send_stop=False, keep_bt_on=(mode != "off"))
+                    if ping_is_ctrl:
+                        self._on_ctrl_disconnect_work(ping_sock, "P2P TCP keepalive send failed", immediate=False)
+                    else:
+                        log("RFCOMM keepalive send failed; resetting session")
+                        self._teardown_session(send_stop=False, keep_bt_on=(mode != "off"))
             else:
                 self._emit_status()
 

@@ -8,6 +8,7 @@ IP6T="ip6tables -w 2"
 STATE_IPFWD="/dev/.opdlink_ipfwd_orig"
 STATE_IP6FWD="/dev/.opdlink_ip6fwd_orig"
 STATE_P2P_IF="/dev/.opdlink_p2p_if"
+STATE_P2P_IP="/dev/.opdlink_p2p_ip"
 STATE_OUT_IF="/dev/.opdlink_out_if"
 STATE_TABLE="/dev/.opdlink_table_id"
 STATE_V6_OUT_IF="/dev/.opdlink_v6_out_if"
@@ -17,6 +18,11 @@ STATE_TABLET_LL="/dev/.opdlink_tablet_ll"
 STATE_V4_DIRTY="/dev/.opdlink_v4_dirty"
 STATE_V6_DIRTY="/dev/.opdlink_v6_dirty"
 STATE_V6NAT="/dev/.opdlink_v6nat_ok"
+OPD_RT_TABLE="2413"
+OPD_PREF_LOCAL="50"
+OPD_PREF_FWD="51"
+OPD_PREF_TMP="52"
+ENSURE_CHANGED=0
 
 log_err() {
     echo "ERR: $*" >&2
@@ -223,17 +229,167 @@ get_p2p_cur_state() {
     dumpsys wifip2p 2>/dev/null | sed -n 's/.*curState=\([A-Za-z0-9_]*\).*/\1/p' | head -n1
 }
 
+ensure_jump_top() {
+    ipt_bin="$1"
+    tbl="$2"
+    builtin="$3"
+    target="$4"
+
+    first="$($ipt_bin -t "$tbl" -S "$builtin" 1 2>/dev/null || true)"
+    if [ "$first" = "-A ${builtin} -j ${target}" ]; then
+        return 0
+    fi
+    while $ipt_bin -t "$tbl" -D "$builtin" -j "$target" >/dev/null 2>&1; do :; done
+    if $ipt_bin -t "$tbl" -I "$builtin" 1 -j "$target" >/dev/null 2>&1; then
+        ENSURE_CHANGED=1
+        return 0
+    fi
+    return 1
+}
+
+remove_chain() {
+    ipt_bin="$1"
+    tbl="$2"
+    builtin="$3"
+    target="$4"
+
+    while $ipt_bin -t "$tbl" -D "$builtin" -j "$target" >/dev/null 2>&1; do :; done
+    $ipt_bin -t "$tbl" -F "$target" >/dev/null 2>&1 || true
+    $ipt_bin -t "$tbl" -X "$target" >/dev/null 2>&1 || true
+}
+
+has_v4_local_rule() {
+    found="$(ip -4 rule show 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            "${OPD_PREF_LOCAL}:"*"to 192.168.49.0/24 lookup ${OPD_RT_TABLE}"|"${OPD_PREF_LOCAL}:"*"to 192.168.49.0/24 lookup ${OPD_RT_TABLE} "*)
+                echo 1
+                break
+                ;;
+        esac
+    done)"
+    [ "$found" = "1" ]
+}
+
+has_v4_fwd_rule() {
+    p2p_if="$1"
+    table_id="$2"
+    out_if="$3"
+    found="$(ip -4 rule show 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            "${OPD_PREF_FWD}:"*"from 192.168.49.0/24"*"iif ${p2p_if} lookup ${table_id}"|\
+            "${OPD_PREF_FWD}:"*"from 192.168.49.0/24"*"iif ${p2p_if} lookup ${table_id} "*|\
+            "${OPD_PREF_FWD}:"*"from 192.168.49.0/24"*"iif ${p2p_if} lookup ${out_if}"|\
+            "${OPD_PREF_FWD}:"*"from 192.168.49.0/24"*"iif ${p2p_if} lookup ${out_if} "*)
+                echo 1
+                break
+                ;;
+        esac
+    done)"
+    [ "$found" = "1" ]
+}
+
+ensure_v4_local_table_and_rule() {
+    p2p_if="$1"
+    p2p_ip="$2"
+
+    if [ -n "$p2p_ip" ] && [ "$p2p_ip" != "none" ]; then
+        ip -4 route replace 192.168.49.0/24 dev "$p2p_if" scope link src "$p2p_ip" table "$OPD_RT_TABLE" >/dev/null 2>&1 \
+            || ip -4 route replace 192.168.49.0/24 dev "$p2p_if" scope link table "$OPD_RT_TABLE"
+    else
+        ip -4 route replace 192.168.49.0/24 dev "$p2p_if" scope link table "$OPD_RT_TABLE"
+    fi
+
+    if ! has_v4_local_rule; then
+        while ip -4 rule del pref "$OPD_PREF_LOCAL" >/dev/null 2>&1; do :; done
+        while ip -4 rule del pref 9996 >/dev/null 2>&1; do :; done
+        ip -4 rule add pref "$OPD_PREF_LOCAL" to 192.168.49.0/24 lookup "$OPD_RT_TABLE"
+        ENSURE_CHANGED=1
+    fi
+}
+
+swap_v4_fwd_rule() {
+    p2p_if="$1"
+    table_id="$2"
+    out_if="$3"
+
+    if has_v4_fwd_rule "$p2p_if" "$table_id" "$out_if"; then
+        return 0
+    fi
+    while ip -4 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+    ip -4 rule add pref "$OPD_PREF_TMP" iif "$p2p_if" from 192.168.49.0/24 lookup "$table_id"
+    while ip -4 rule del pref "$OPD_PREF_FWD" >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref 9997 >/dev/null 2>&1; do :; done
+    ip -4 rule add pref "$OPD_PREF_FWD" iif "$p2p_if" from 192.168.49.0/24 lookup "$table_id"
+    while ip -4 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+    ENSURE_CHANGED=1
+}
+
+apply_v4_bypass_chains() {
+    p2p_if="$1"
+    if_missing_only="${2:-0}"
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IPT -t mangle -L opdlink_pre_mangle -n >/dev/null 2>&1; then
+        $IPT -t mangle -N opdlink_pre_mangle >/dev/null 2>&1 || true
+        $IPT -t mangle -F opdlink_pre_mangle
+        $IPT -t mangle -A opdlink_pre_mangle -i "$p2p_if" -j ACCEPT
+        $IPT -t mangle -A opdlink_pre_mangle -d 192.168.49.0/24 -j ACCEPT
+        $IPT -t mangle -A opdlink_pre_mangle -m conntrack --ctorigsrc 192.168.49.0/24 -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IPT" mangle PREROUTING opdlink_pre_mangle
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IPT -t nat -L opdlink_pre_nat -n >/dev/null 2>&1; then
+        $IPT -t nat -N opdlink_pre_nat >/dev/null 2>&1 || true
+        $IPT -t nat -F opdlink_pre_nat
+        $IPT -t nat -A opdlink_pre_nat -i "$p2p_if" -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IPT" nat PREROUTING opdlink_pre_nat
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IPT -t mangle -L opdlink_out_mangle -n >/dev/null 2>&1; then
+        $IPT -t mangle -N opdlink_out_mangle >/dev/null 2>&1 || true
+        $IPT -t mangle -F opdlink_out_mangle
+        $IPT -t mangle -A opdlink_out_mangle -d 192.168.49.0/24 -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IPT" mangle OUTPUT opdlink_out_mangle
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IPT -t nat -L opdlink_out_nat -n >/dev/null 2>&1; then
+        $IPT -t nat -N opdlink_out_nat >/dev/null 2>&1 || true
+        $IPT -t nat -F opdlink_out_nat
+        $IPT -t nat -A opdlink_out_nat -d 192.168.49.0/24 -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IPT" nat OUTPUT opdlink_out_nat
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IPT -t filter -L opdlink_out_filter -n >/dev/null 2>&1; then
+        $IPT -t filter -N opdlink_out_filter >/dev/null 2>&1 || true
+        $IPT -t filter -F opdlink_out_filter
+        $IPT -t filter -A opdlink_out_filter -d 192.168.49.0/24 -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IPT" filter OUTPUT opdlink_out_filter
+}
+
 clear_rules_and_chains() {
-    while ip rule del pref 9996 >/dev/null 2>&1; do :; done
-    while ip rule del pref 9997 >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref "$OPD_PREF_LOCAL" >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref "$OPD_PREF_FWD" >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref 9996 >/dev/null 2>&1; do :; done
+    while ip -4 rule del pref 9997 >/dev/null 2>&1; do :; done
+    ip -4 route flush table "$OPD_RT_TABLE" >/dev/null 2>&1 || true
 
-    $IPT -D tetherctrl_FORWARD -j opdlink_fwd >/dev/null 2>&1 || true
-    $IPT -F opdlink_fwd >/dev/null 2>&1 || true
-    $IPT -X opdlink_fwd >/dev/null 2>&1 || true
+    while $IPT -t filter -D tetherctrl_FORWARD -j opdlink_fwd >/dev/null 2>&1; do :; done
+    remove_chain "$IPT" filter FORWARD opdlink_fwd
 
-    $IPT -t nat -D tetherctrl_nat_POSTROUTING -j opdlink_nat >/dev/null 2>&1 || true
-    $IPT -t nat -F opdlink_nat >/dev/null 2>&1 || true
-    $IPT -t nat -X opdlink_nat >/dev/null 2>&1 || true
+    while $IPT -t nat -D tetherctrl_nat_POSTROUTING -j opdlink_nat >/dev/null 2>&1; do :; done
+    remove_chain "$IPT" nat POSTROUTING opdlink_nat
+
+    remove_chain "$IPT" mangle PREROUTING opdlink_pre_mangle
+    remove_chain "$IPT" nat PREROUTING opdlink_pre_nat
+    remove_chain "$IPT" mangle OUTPUT opdlink_out_mangle
+    remove_chain "$IPT" nat OUTPUT opdlink_out_nat
+    remove_chain "$IPT" filter OUTPUT opdlink_out_filter
     rm -f "$STATE_V4_DIRTY"
 }
 
@@ -247,23 +403,34 @@ v4_rules_maybe_dirty() {
     return 1
 }
 
-ensure_p2p_local_rule() {
-    while ip rule del pref 9996 >/dev/null 2>&1; do :; done
-    ip rule add pref 9996 to 192.168.49.0/24 lookup main
-}
-
 apply_nat() {
     p2p_if="$1"
     upstream_req="$2"
+    p2p_ip="${3:-}"
+    if [ -z "$p2p_ip" ] && [ -f "$STATE_P2P_IP" ]; then
+        p2p_ip="$(cat "$STATE_P2P_IP" 2>/dev/null || true)"
+    fi
+    if [ -z "$p2p_ip" ]; then
+        p2p_info_cur="$(find_p2p_ip || true)"
+        if [ -n "$p2p_info_cur" ]; then
+            p2p_ip="${p2p_info_cur##* }"
+        fi
+    fi
+
+    : > "$STATE_V4_DIRTY"
+    apply_v4_bypass_chains "$p2p_if" 0
+    ensure_v4_local_table_and_rule "$p2p_if" "$p2p_ip"
 
     resolved="$(resolve_upstream "$upstream_req" || true)"
     if [ -z "$resolved" ]; then
-        # No physical upstream yet: keep P2P link and local control reachable without stale NAT rules
-        if v4_rules_maybe_dirty; then
-            clear_rules_and_chains
-        fi
-        : > "$STATE_V4_DIRTY"
-        ensure_p2p_local_rule
+        # No physical upstream yet: keep P2P link, local control and bypass intact without stale NAT rules
+        while ip -4 rule del pref "$OPD_PREF_FWD" >/dev/null 2>&1; do :; done
+        while ip -4 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+        while ip -4 rule del pref 9997 >/dev/null 2>&1; do :; done
+        while $IPT -t filter -D tetherctrl_FORWARD -j opdlink_fwd >/dev/null 2>&1; do :; done
+        remove_chain "$IPT" filter FORWARD opdlink_fwd
+        while $IPT -t nat -D tetherctrl_nat_POSTROUTING -j opdlink_nat >/dev/null 2>&1; do :; done
+        remove_chain "$IPT" nat POSTROUTING opdlink_nat
         echo "none" > "$STATE_OUT_IF"
         echo "" > "$STATE_TABLE"
         echo "none"
@@ -273,24 +440,20 @@ apply_nat() {
     out_if="${resolved%% *}"
     table_id="${resolved##* }"
 
-    if v4_rules_maybe_dirty; then
-        clear_rules_and_chains
-    fi
-    : > "$STATE_V4_DIRTY"
-
+    while $IPT -t filter -D tetherctrl_FORWARD -j opdlink_fwd >/dev/null 2>&1; do :; done
     $IPT -N opdlink_fwd >/dev/null 2>&1 || true
     $IPT -F opdlink_fwd
     $IPT -A opdlink_fwd -i "$p2p_if" -o "$out_if" -j ACCEPT
     $IPT -A opdlink_fwd -i "$out_if" -o "$p2p_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-    $IPT -I tetherctrl_FORWARD 1 -j opdlink_fwd
+    ensure_jump_top "$IPT" filter FORWARD opdlink_fwd
 
+    while $IPT -t nat -D tetherctrl_nat_POSTROUTING -j opdlink_nat >/dev/null 2>&1; do :; done
     $IPT -t nat -N opdlink_nat >/dev/null 2>&1 || true
     $IPT -t nat -F opdlink_nat
     $IPT -t nat -A opdlink_nat -s 192.168.49.0/24 -o "$out_if" -j MASQUERADE
-    $IPT -t nat -I tetherctrl_nat_POSTROUTING 1 -j opdlink_nat
+    ensure_jump_top "$IPT" nat POSTROUTING opdlink_nat
 
-    ip rule add pref 9996 to 192.168.49.0/24 lookup main
-    ip rule add pref 9997 from 192.168.49.0/24 lookup "$table_id"
+    swap_v4_fwd_rule "$p2p_if" "$table_id" "$out_if"
 
     echo "$out_if" > "$STATE_OUT_IF"
     echo "$table_id" > "$STATE_TABLE"
@@ -298,9 +461,115 @@ apply_nat() {
     return 0
 }
 
+has_v6_local_rule() {
+    tablet_v6="$1"
+    found="$(ip -6 rule show 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            "${OPD_PREF_LOCAL}:"*"to ${tablet_v6} lookup ${OPD_RT_TABLE}"|\
+            "${OPD_PREF_LOCAL}:"*"to ${tablet_v6} lookup ${OPD_RT_TABLE} "*|\
+            "${OPD_PREF_LOCAL}:"*"to ${tablet_v6}/128 lookup ${OPD_RT_TABLE}"|\
+            "${OPD_PREF_LOCAL}:"*"to ${tablet_v6}/128 lookup ${OPD_RT_TABLE} "*)
+                echo 1
+                break
+                ;;
+        esac
+    done)"
+    [ "$found" = "1" ]
+}
+
+has_v6_fwd_rule() {
+    p2p_if="$1"
+    v6_table_id="$2"
+    v6_out_if="$3"
+    found="$(ip -6 rule show 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            "${OPD_PREF_FWD}:"*"iif ${p2p_if} lookup ${v6_table_id}"|\
+            "${OPD_PREF_FWD}:"*"iif ${p2p_if} lookup ${v6_table_id} "*|\
+            "${OPD_PREF_FWD}:"*"iif ${p2p_if} lookup ${v6_out_if}"|\
+            "${OPD_PREF_FWD}:"*"iif ${p2p_if} lookup ${v6_out_if} "*)
+                echo 1
+                break
+                ;;
+        esac
+    done)"
+    [ "$found" = "1" ]
+}
+
+ensure_v6_local_table_and_rule() {
+    p2p_if="$1"
+    tablet_v6="$2"
+    tablet_ll="$3"
+
+    if [ -n "$tablet_ll" ] && [ "$tablet_ll" != "none" ]; then
+        ip -6 route replace "${tablet_v6}/128" via "$tablet_ll" dev "$p2p_if" table "$OPD_RT_TABLE"
+    else
+        ip -6 route replace "${tablet_v6}/128" dev "$p2p_if" table "$OPD_RT_TABLE"
+    fi
+    if ! has_v6_local_rule "$tablet_v6"; then
+        while ip -6 rule del pref "$OPD_PREF_LOCAL" >/dev/null 2>&1; do :; done
+        while ip -6 rule del pref 9996 >/dev/null 2>&1; do :; done
+        ip -6 rule add pref "$OPD_PREF_LOCAL" to "${tablet_v6}/128" lookup "$OPD_RT_TABLE"
+        ENSURE_CHANGED=1
+    fi
+}
+
+swap_v6_fwd_rule() {
+    p2p_if="$1"
+    v6_table_id="$2"
+    v6_out_if="$3"
+
+    if has_v6_fwd_rule "$p2p_if" "$v6_table_id" "$v6_out_if"; then
+        return 0
+    fi
+    while ip -6 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+    ip -6 rule add pref "$OPD_PREF_TMP" iif "$p2p_if" lookup "$v6_table_id"
+    while ip -6 rule del pref "$OPD_PREF_FWD" >/dev/null 2>&1; do :; done
+    while ip -6 rule del pref 9997 >/dev/null 2>&1; do :; done
+    ip -6 rule add pref "$OPD_PREF_FWD" iif "$p2p_if" lookup "$v6_table_id"
+    while ip -6 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
+    ENSURE_CHANGED=1
+}
+
+apply_v6_bypass_chains() {
+    p2p_if="$1"
+    tablet_v6="$2"
+    if_missing_only="${3:-0}"
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IP6T -t mangle -L opdlink_pre_mangle6 -n >/dev/null 2>&1; then
+        $IP6T -t mangle -N opdlink_pre_mangle6 >/dev/null 2>&1 || true
+        $IP6T -t mangle -F opdlink_pre_mangle6
+        $IP6T -t mangle -A opdlink_pre_mangle6 -i "$p2p_if" -j ACCEPT
+        $IP6T -t mangle -A opdlink_pre_mangle6 -d "${tablet_v6}/128" -j ACCEPT
+        $IP6T -t mangle -A opdlink_pre_mangle6 -m conntrack --ctorigsrc "${tablet_v6}/128" -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IP6T" mangle PREROUTING opdlink_pre_mangle6
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IP6T -t mangle -L opdlink_out_mangle6 -n >/dev/null 2>&1; then
+        $IP6T -t mangle -N opdlink_out_mangle6 >/dev/null 2>&1 || true
+        $IP6T -t mangle -F opdlink_out_mangle6
+        $IP6T -t mangle -A opdlink_out_mangle6 -d "${tablet_v6}/128" -j ACCEPT
+        $IP6T -t mangle -A opdlink_out_mangle6 -o "$p2p_if" -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IP6T" mangle OUTPUT opdlink_out_mangle6
+
+    if [ "$if_missing_only" -eq 0 ] || ! $IP6T -t filter -L opdlink_out_filter6 -n >/dev/null 2>&1; then
+        $IP6T -t filter -N opdlink_out_filter6 >/dev/null 2>&1 || true
+        $IP6T -t filter -F opdlink_out_filter6
+        $IP6T -t filter -A opdlink_out_filter6 -d "${tablet_v6}/128" -j ACCEPT
+        ENSURE_CHANGED=1
+    fi
+    ensure_jump_top "$IP6T" filter OUTPUT opdlink_out_filter6
+}
+
 clear_v6_rules_and_chains() {
+    while ip -6 rule del pref "$OPD_PREF_LOCAL" >/dev/null 2>&1; do :; done
+    while ip -6 rule del pref "$OPD_PREF_FWD" >/dev/null 2>&1; do :; done
+    while ip -6 rule del pref "$OPD_PREF_TMP" >/dev/null 2>&1; do :; done
     while ip -6 rule del pref 9996 >/dev/null 2>&1; do :; done
     while ip -6 rule del pref 9997 >/dev/null 2>&1; do :; done
+    ip -6 route flush table "$OPD_RT_TABLE" >/dev/null 2>&1 || true
 
     if [ -f "$STATE_V6_ADDR" ]; then
         old_v6="$(cat "$STATE_V6_ADDR" 2>/dev/null || true)"
@@ -315,18 +584,19 @@ clear_v6_rules_and_chains() {
         fi
     fi
 
-    $IP6T -D tetherctrl_FORWARD -j opdlink_fwd6 >/dev/null 2>&1 || true
-    $IP6T -D FORWARD -j opdlink_fwd6 >/dev/null 2>&1 || true
-    $IP6T -F opdlink_fwd6 >/dev/null 2>&1 || true
-    $IP6T -X opdlink_fwd6 >/dev/null 2>&1 || true
+    while $IP6T -t filter -D tetherctrl_FORWARD -j opdlink_fwd6 >/dev/null 2>&1; do :; done
+    remove_chain "$IP6T" filter FORWARD opdlink_fwd6
 
-    $IP6T -t nat -D POSTROUTING -j opdlink_nat6 >/dev/null 2>&1 || true
-    $IP6T -t nat -F opdlink_nat6 >/dev/null 2>&1 || true
-    $IP6T -t nat -X opdlink_nat6 >/dev/null 2>&1 || true
+    v6nat_cached="$(cat "$STATE_V6NAT" 2>/dev/null || true)"
+    if [ "$v6nat_cached" != "0" ]; then
+        remove_chain "$IP6T" nat POSTROUTING opdlink_nat6
+        remove_chain "$IP6T" nat PREROUTING opdlink_pre_nat6
+    fi
 
-    $IP6T -t mangle -D FORWARD -j opdlink_mangle6 >/dev/null 2>&1 || true
-    $IP6T -t mangle -F opdlink_mangle6 >/dev/null 2>&1 || true
-    $IP6T -t mangle -X opdlink_mangle6 >/dev/null 2>&1 || true
+    remove_chain "$IP6T" mangle FORWARD opdlink_mangle6
+    remove_chain "$IP6T" mangle PREROUTING opdlink_pre_mangle6
+    remove_chain "$IP6T" mangle OUTPUT opdlink_out_mangle6
+    remove_chain "$IP6T" filter OUTPUT opdlink_out_filter6
     rm -f "$STATE_V6_DIRTY"
 }
 
@@ -370,13 +640,25 @@ apply_v6() {
         return 0
     fi
 
-    if v6_rules_maybe_dirty; then
-        clear_v6_rules_and_chains
-    fi
-    : > "$STATE_V6_DIRTY"
-
     v6_out_if="${resolved%% *}"
     v6_table_id="${resolved##* }"
+
+    # Clean stale /128 route or proxy NDP entry if tablet IPv6 or upstream interface changed
+    if [ -f "$STATE_V6_ADDR" ]; then
+        old_v6="$(cat "$STATE_V6_ADDR" 2>/dev/null || true)"
+        old_out="$(cat "$STATE_V6_OUT_IF" 2>/dev/null || echo none)"
+        if [ -n "$old_v6" ]; then
+            if [ "$old_v6" != "$tablet_v6" ]; then
+                ip -6 route del "${old_v6}/128" table "$OPD_RT_TABLE" >/dev/null 2>&1 || true
+                ip -6 route del "${old_v6}/128" table main >/dev/null 2>&1 || true
+            fi
+            if [ -n "$old_out" ] && [ "$old_out" != "none" ] && { [ "$old_v6" != "$tablet_v6" ] || [ "$old_out" != "$v6_out_if" ]; }; then
+                ip -6 neigh del proxy "$old_v6" dev "$old_out" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    : > "$STATE_V6_DIRTY"
 
     echo 0 > "/proc/sys/net/ipv6/conf/${p2p_if}/disable_ipv6" 2>/dev/null || true
     echo 2 > "/proc/sys/net/ipv6/conf/${v6_out_if}/accept_ra" 2>/dev/null || true
@@ -387,21 +669,20 @@ apply_v6() {
     echo 1 > "/proc/sys/net/ipv6/conf/${p2p_if}/forwarding" 2>/dev/null || true
     echo 1 > "/proc/sys/net/ipv6/conf/${v6_out_if}/forwarding" 2>/dev/null || true
 
+    apply_v6_bypass_chains "$p2p_if" "$tablet_v6" 0
+
+    while $IP6T -t filter -D tetherctrl_FORWARD -j opdlink_fwd6 >/dev/null 2>&1; do :; done
     $IP6T -N opdlink_fwd6 >/dev/null 2>&1 || true
     $IP6T -F opdlink_fwd6
     $IP6T -A opdlink_fwd6 -i "$p2p_if" -o "$v6_out_if" -j ACCEPT
     $IP6T -A opdlink_fwd6 -i "$v6_out_if" -o "$p2p_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
     $IP6T -A opdlink_fwd6 -i "$v6_out_if" -o "$p2p_if" -p ipv6-icmp -j ACCEPT
-    if $IP6T -L tetherctrl_FORWARD -n >/dev/null 2>&1; then
-        $IP6T -I tetherctrl_FORWARD 1 -j opdlink_fwd6
-    else
-        $IP6T -I FORWARD 1 -j opdlink_fwd6
-    fi
+    ensure_jump_top "$IP6T" filter FORWARD opdlink_fwd6
 
     if $IP6T -t mangle -N opdlink_mangle6 >/dev/null 2>&1 || $IP6T -t mangle -L opdlink_mangle6 -n >/dev/null 2>&1; then
         $IP6T -t mangle -F opdlink_mangle6 >/dev/null 2>&1 || true
         if $IP6T -t mangle -A opdlink_mangle6 -o "$v6_out_if" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1; then
-            $IP6T -t mangle -I FORWARD 1 -j opdlink_mangle6 >/dev/null 2>&1 || true
+            ensure_jump_top "$IP6T" mangle FORWARD opdlink_mangle6 || true
         fi
     fi
 
@@ -411,13 +692,16 @@ apply_v6() {
         if $IP6T -t nat -N opdlink_nat6 >/dev/null 2>&1 || $IP6T -t nat -L opdlink_nat6 -n >/dev/null 2>&1; then
             if $IP6T -t nat -F opdlink_nat6 >/dev/null 2>&1 \
                 && $IP6T -t nat -A opdlink_nat6 -s "${tablet_v6}/128" -o "$v6_out_if" -j MASQUERADE >/dev/null 2>&1 \
-                && $IP6T -t nat -I POSTROUTING 1 -j opdlink_nat6 >/dev/null 2>&1; then
+                && ensure_jump_top "$IP6T" nat POSTROUTING opdlink_nat6; then
+                $IP6T -t nat -N opdlink_pre_nat6 >/dev/null 2>&1 || true
+                $IP6T -t nat -F opdlink_pre_nat6 >/dev/null 2>&1 || true
+                $IP6T -t nat -A opdlink_pre_nat6 -i "$p2p_if" -j ACCEPT >/dev/null 2>&1 || true
+                ensure_jump_top "$IP6T" nat PREROUTING opdlink_pre_nat6 || true
                 nat6_ok=1
                 echo 1 > "$STATE_V6NAT" 2>/dev/null || true
             else
-                $IP6T -t nat -D POSTROUTING -j opdlink_nat6 >/dev/null 2>&1 || true
-                $IP6T -t nat -F opdlink_nat6 >/dev/null 2>&1 || true
-                $IP6T -t nat -X opdlink_nat6 >/dev/null 2>&1 || true
+                remove_chain "$IP6T" nat POSTROUTING opdlink_nat6
+                remove_chain "$IP6T" nat PREROUTING opdlink_pre_nat6
                 echo 0 > "$STATE_V6NAT" 2>/dev/null || true
             fi
         else
@@ -430,13 +714,8 @@ apply_v6() {
         ip -6 neigh replace proxy "$tablet_v6" dev "$v6_out_if" >/dev/null 2>&1 || true
     fi
 
-    if [ -n "$tablet_ll" ] && [ "$tablet_ll" != "none" ]; then
-        ip -6 route replace "${tablet_v6}/128" via "$tablet_ll" dev "$p2p_if" table main
-    else
-        ip -6 route replace "${tablet_v6}/128" dev "$p2p_if" table main
-    fi
-    ip -6 rule add pref 9996 to "${tablet_v6}/128" lookup main
-    ip -6 rule add pref 9997 iif "$p2p_if" lookup "$v6_table_id"
+    ensure_v6_local_table_and_rule "$p2p_if" "$tablet_v6" "$tablet_ll"
+    swap_v6_fwd_rule "$p2p_if" "$v6_table_id" "$v6_out_if"
 
     echo "$v6_out_if" > "$STATE_V6_OUT_IF"
     echo "$v6_table_id" > "$STATE_V6_TABLE"
@@ -467,7 +746,7 @@ cmd_down() {
             echo "$orig6" > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
         fi
     fi
-    rm -f "$STATE_IPFWD" "$STATE_IP6FWD" "$STATE_P2P_IF" "$STATE_OUT_IF" "$STATE_TABLE" \
+    rm -f "$STATE_IPFWD" "$STATE_IP6FWD" "$STATE_P2P_IF" "$STATE_P2P_IP" "$STATE_OUT_IF" "$STATE_TABLE" \
           "$STATE_V6_OUT_IF" "$STATE_V6_TABLE" "$STATE_V6_ADDR" "$STATE_TABLET_LL"
     cmd_cancel
     echo "OK down"
@@ -630,6 +909,7 @@ cmd_up() {
     p2p_if="${p2p_info%% *}"
     p2p_ip="${p2p_info##* }"
     echo "$p2p_if" > "$STATE_P2P_IF"
+    echo "$p2p_ip" > "$STATE_P2P_IP"
 
     iw dev "$p2p_if" set power_save off >/dev/null 2>&1 || true
     echo 0 > "/proc/sys/net/ipv4/conf/${p2p_if}/rp_filter" 2>/dev/null || true
@@ -641,7 +921,7 @@ cmd_up() {
     fi
     echo 1 > /proc/sys/net/ipv4/ip_forward
 
-    out_if="$(apply_nat "$p2p_if" "$upstream_req")"
+    out_if="$(apply_nat "$p2p_if" "$upstream_req" "$p2p_ip")"
     p2p_v6_ll="$(wait_p2p_v6_ll "$p2p_if" || true)"
     v6_out="$(apply_v6 "$p2p_if" "$v6_upstream_req" "$tablet_v6" "$tablet_ll")"
     echo "OK ${p2p_ip} ${out_if} ${p2p_v6_ll:-none} ${v6_out:-none}"
@@ -653,24 +933,119 @@ cmd_switch() {
     tablet_v6="${3:-none}"
     tablet_ll="${4:-none}"
     p2p_if=""
+    p2p_ip=""
     if [ -f "$STATE_P2P_IF" ]; then
         p2p_if="$(cat "$STATE_P2P_IF" 2>/dev/null || true)"
     fi
-    if [ -z "$p2p_if" ]; then
+    if [ -f "$STATE_P2P_IP" ]; then
+        p2p_ip="$(cat "$STATE_P2P_IP" 2>/dev/null || true)"
+    fi
+    if [ -z "$p2p_if" ] || [ -z "$p2p_ip" ]; then
         p2p_info="$(find_p2p_ip || true)"
-        p2p_if="${p2p_info%% *}"
+        if [ -n "$p2p_info" ]; then
+            [ -n "$p2p_if" ] || p2p_if="${p2p_info%% *}"
+            [ -n "$p2p_ip" ] || p2p_ip="${p2p_info##* }"
+        fi
     fi
     if [ -z "$p2p_if" ]; then
         log_err "no active p2p interface"
         exit 1
     fi
+    if [ -n "$p2p_ip" ]; then
+        echo "$p2p_ip" > "$STATE_P2P_IP"
+    fi
     if [ "$tablet_ll" = "none" ] && [ -f "$STATE_TABLET_LL" ]; then
         tablet_ll="$(cat "$STATE_TABLET_LL" 2>/dev/null || echo none)"
     fi
-    out_if="$(apply_nat "$p2p_if" "$upstream_req")"
+    out_if="$(apply_nat "$p2p_if" "$upstream_req" "$p2p_ip")"
     p2p_v6_ll="$(find_p2p_v6_ll "$p2p_if" || true)"
     v6_out="$(apply_v6 "$p2p_if" "$v6_upstream_req" "$tablet_v6" "$tablet_ll")"
     echo "OK switch ${out_if} ${p2p_v6_ll:-none} ${v6_out:-none}"
+}
+
+cmd_ensure_top() {
+    ENSURE_CHANGED=0
+    p2p_if=""
+    p2p_ip=""
+    if [ -f "$STATE_P2P_IF" ]; then
+        p2p_if="$(cat "$STATE_P2P_IF" 2>/dev/null || true)"
+    fi
+    if [ -f "$STATE_P2P_IP" ]; then
+        p2p_ip="$(cat "$STATE_P2P_IP" 2>/dev/null || true)"
+    fi
+    if [ -z "$p2p_if" ] || [ -z "$p2p_ip" ]; then
+        p2p_info="$(find_p2p_ip || true)"
+        if [ -n "$p2p_info" ]; then
+            [ -n "$p2p_if" ] || p2p_if="${p2p_info%% *}"
+            [ -n "$p2p_ip" ] || p2p_ip="${p2p_info##* }"
+        fi
+    fi
+    if [ -z "$p2p_if" ]; then
+        echo "OK ensure-top noop"
+        return 0
+    fi
+
+    apply_v4_bypass_chains "$p2p_if" 1
+    ensure_v4_local_table_and_rule "$p2p_if" "$p2p_ip"
+
+    out_if="$(cat "$STATE_OUT_IF" 2>/dev/null || echo none)"
+    table_id="$(cat "$STATE_TABLE" 2>/dev/null || true)"
+    if [ -n "$out_if" ] && [ "$out_if" != "none" ] && [ -n "$table_id" ]; then
+        if ! $IPT -t filter -L opdlink_fwd -n >/dev/null 2>&1; then
+            $IPT -N opdlink_fwd >/dev/null 2>&1 || true
+            $IPT -F opdlink_fwd
+            $IPT -A opdlink_fwd -i "$p2p_if" -o "$out_if" -j ACCEPT
+            $IPT -A opdlink_fwd -i "$out_if" -o "$p2p_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+            ENSURE_CHANGED=1
+        fi
+        ensure_jump_top "$IPT" filter FORWARD opdlink_fwd
+
+        if ! $IPT -t nat -L opdlink_nat -n >/dev/null 2>&1; then
+            $IPT -t nat -N opdlink_nat >/dev/null 2>&1 || true
+            $IPT -t nat -F opdlink_nat
+            $IPT -t nat -A opdlink_nat -s 192.168.49.0/24 -o "$out_if" -j MASQUERADE
+            ENSURE_CHANGED=1
+        fi
+        ensure_jump_top "$IPT" nat POSTROUTING opdlink_nat
+
+        swap_v4_fwd_rule "$p2p_if" "$table_id" "$out_if"
+    fi
+
+    v6_out_if="$(cat "$STATE_V6_OUT_IF" 2>/dev/null || echo none)"
+    v6_table_id="$(cat "$STATE_V6_TABLE" 2>/dev/null || true)"
+    tablet_v6="$(cat "$STATE_V6_ADDR" 2>/dev/null || true)"
+    tablet_ll="$(cat "$STATE_TABLET_LL" 2>/dev/null || echo none)"
+    if [ -n "$v6_out_if" ] && [ "$v6_out_if" != "none" ] && [ -n "$v6_table_id" ] && [ -n "$tablet_v6" ]; then
+        apply_v6_bypass_chains "$p2p_if" "$tablet_v6" 1
+        if ! $IP6T -t filter -L opdlink_fwd6 -n >/dev/null 2>&1; then
+            $IP6T -N opdlink_fwd6 >/dev/null 2>&1 || true
+            $IP6T -F opdlink_fwd6
+            $IP6T -A opdlink_fwd6 -i "$p2p_if" -o "$v6_out_if" -j ACCEPT
+            $IP6T -A opdlink_fwd6 -i "$v6_out_if" -o "$p2p_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+            $IP6T -A opdlink_fwd6 -i "$v6_out_if" -o "$p2p_if" -p ipv6-icmp -j ACCEPT
+            ENSURE_CHANGED=1
+        fi
+        ensure_jump_top "$IP6T" filter FORWARD opdlink_fwd6
+
+        if $IP6T -t mangle -L opdlink_mangle6 -n >/dev/null 2>&1; then
+            ensure_jump_top "$IP6T" mangle FORWARD opdlink_mangle6 || true
+        fi
+
+        v6nat_cached="$(cat "$STATE_V6NAT" 2>/dev/null || true)"
+        if [ "$v6nat_cached" = "1" ]; then
+            if $IP6T -t nat -L opdlink_nat6 -n >/dev/null 2>&1; then
+                ensure_jump_top "$IP6T" nat POSTROUTING opdlink_nat6 || true
+            fi
+            if $IP6T -t nat -L opdlink_pre_nat6 -n >/dev/null 2>&1; then
+                ensure_jump_top "$IP6T" nat PREROUTING opdlink_pre_nat6 || true
+            fi
+        fi
+
+        ensure_v6_local_table_and_rule "$p2p_if" "$tablet_v6" "$tablet_ll"
+        swap_v6_fwd_rule "$p2p_if" "$v6_table_id" "$v6_out_if"
+    fi
+
+    echo "OK ensure-top changed=${ENSURE_CHANGED}"
 }
 
 cmd_status() {
@@ -746,6 +1121,9 @@ case "${1:-}" in
     down)
         cmd_down
         ;;
+    ensure-top)
+        cmd_ensure_top
+        ;;
     cancel)
         cmd_cancel
         echo "OK cancel"
@@ -766,7 +1144,7 @@ case "${1:-}" in
         cmd_adb_status
         ;;
     *)
-        log_err "usage: helper.sh {up <ssid> <psk> <freq> <upstream> [v6_upstream] [tablet_v6] [tablet_ll] [reset_p2p]|switch <upstream> [v6_upstream] [tablet_v6] [tablet_ll]|down|status|sta-freq|adb-on|adb-off|adb-status}"
+        log_err "usage: helper.sh {up <ssid> <psk> <freq> <upstream> [v6_upstream] [tablet_v6] [tablet_ll] [reset_p2p]|switch <upstream> [v6_upstream] [tablet_v6] [tablet_ll]|ensure-top|down|status|sta-freq|adb-on|adb-off|adb-status}"
         exit 2
         ;;
 esac
