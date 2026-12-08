@@ -1,0 +1,48 @@
+From: OPD2413 Fedora Maintainers <opd2413@local>
+Subject: [PATCH] pipeline: simple: Always apply non-immutable media link state in setupLinks()
+
+SimpleCameraData::setupLinks() previously skipped disabling competing links
+or enabling the target sinkLink based on the cached MEDIA_LNK_FL_ENABLED bit
+in MediaLink::flags().
+
+When multiple processes share a single media controller graph (for example
+WirePlumber, opd2413-faced, camera apps, or Android container bridges on
+qcom-camss where front and back sensors share msm_csid0[0]), another process
+may enable a competing link or disable the previously active link behind a
+long-lived CameraManager's back. Skipping setEnabled(false) on a competing
+link because the stale userspace cache still shows it disabled causes
+MEDIA_IOC_SETUP_LINK on the desired sinkLink to fail with -EBUSY, and
+skipping setEnabled(true) on sinkLink leaves the pipeline unlinked.
+
+Always invoke setEnabled(false) on non-immutable competing links and
+setEnabled(true) on a non-immutable sinkLink, matching MediaDevice::disableLinks()
+and letting the kernel check the authoritative link flags.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 8ed6c94..a6e2d1b 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -798,16 +798,15 @@ int SimpleCameraData::setupLinks()
+ 				if (link == sinkLink)
+ 					continue;
+ 
+-				if ((link->flags() & MEDIA_LNK_FL_ENABLED) &&
+-				    !(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
++				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 					ret = link->setEnabled(false);
+ 					if (ret < 0)
+ 						return ret;
+ 				}
+ 			}
+ 		}
+ 
+-		if (!(sinkLink->flags() & MEDIA_LNK_FL_ENABLED)) {
++		if (!(sinkLink->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 			ret = sinkLink->setEnabled(true);
+ 			if (ret < 0)
+ 				return ret;
+-- 
+2.47.0

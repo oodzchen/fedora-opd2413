@@ -515,6 +515,14 @@ class FaceDaemon:
         return feat / norm, crop_gray, "ok"
 
     def _run_camera_loop(self, timeout_ms: int, cancel_event: threading.Event, frame_cb):
+        try:
+            return self._run_camera_session(timeout_ms, cancel_event, frame_cb)
+        finally:
+            # _run_camera_session's frame is already popped; collect any cycles so
+            # libcamera's weak_ptr CameraManager singleton resets cleanly between runs.
+            gc.collect()
+
+    def _run_camera_session(self, timeout_ms: int, cancel_event: threading.Event, frame_cb):
         cm = libcam.CameraManager.singleton()
         cam = None
         allocator = None
@@ -607,17 +615,26 @@ class FaceDaemon:
                     cam.stop()
             except Exception:
                 pass
+            if cm is not None:
+                try:
+                    # Drain cancelled/completed requests so python3-libcamera drops the
+                    # extra refcount added by queue_request() and CameraManager can exit.
+                    while True:
+                        drained = cm.get_ready_requests()
+                        if not drained:
+                            break
+                        drained.clear()
+                except Exception:
+                    pass
             reqs.clear()
-            del allocator
+            allocator = None
             if acquired and cam is not None:
                 try:
                     cam.release()
                 except Exception:
                     pass
-            # Drop CameraManager references so weak_ptr singleton resets cleanly between runs.
             cam = None
             cm = None
-            gc.collect()
 
     def _wait_for_lockscreen_arm(self, username: str, timeout_ms: int,
                                  sender: str, cancel_event: threading.Event) -> str:

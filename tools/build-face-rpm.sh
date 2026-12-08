@@ -91,7 +91,7 @@ else
     opd_ensure_cached_image "--arch arm64" "$builder" "$image" "$cache" "$setup_cmd"
 
     podman run --rm --arch arm64 --network host \
-        -v "$repo:/repo:ro,Z" -v "$work:/work:Z" -v "$models:/models:ro,Z" \
+        -v "$S:/src:ro,Z" -v "$work:/work:Z" -v "$models:/models:ro,Z" \
         -e VER="$ver" -e REL="$rel" -e JOBS="$jobs" \
         "$builder" bash -euxc '
     rpmbuild -bb \
@@ -99,9 +99,9 @@ else
         --define "_smp_mflags -j${JOBS}" \
         --define "pkgver ${VER}" \
         --define "pkgrel ${REL}" \
-        --define "srcdir /repo/packaging/opd2413-face" \
+        --define "srcdir /src" \
         --define "modeldir /models" \
-        /repo/packaging/opd2413-face/opd2413-face.spec
+        /src/opd2413-face.spec
     ' > "$work/build-$ver-$rel.log" 2>&1 || { tail -60 "$work/build-$ver-$rel.log"; exit 1; }
 
     cp -f "$work/rpm/RPMS/aarch64/"*.rpm "$rpms/"
