@@ -3136,3 +3136,29 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   - 先重启 `opd2413-face.service` 临时恢复，随后升级安装 `opd2413-face-0.1-14` 与 `libcamera{,-ipa,-tools}-0.7.2-5.fc45.opd2413.4` + `python3-libcamera-0.7.2-5.fc45.opd2413.4` 并重启 `opd2413-face.service` 与用户级 `wireplumber.service`；
   - 实机复现链：首次 `org.opd2413.Face1.Verify("colin", "sudo", 1500)` 返回 `(true, 'matched:0.644')`，`ps -L` 确认 `opd2413-faced`（PID `475502`）中无残留 `CameraManager` 线程 → 独立进程 `cam -c /base/soc@0/cci@ac7b000/i2c-bus@1/camera@36 -C1` 抓取后摄一帧并由只读 `MEDIA_IOC_G_TOPOLOGY` 确认 `msm_csiphy4[1] -> msm_csid0[0]` 已为 `ACTIVE` → 再次调用 `Verify` 立即返回 `(true, 'matched:0.649')` 且 `CameraManager` 线程再次退出；
   - `journalctl -u opd2413-face.service` 零 `MediaDevice`/`Device or resource busy` 报错，`systemctl is-system-running = running`，SELinux `Enforcing` 零新增 AVC。
+
+
+### 无线耳机连接与断开防意外外放优化（`opd2413-audio-0.1-13`，`真机通过`）
+
+- **问题排查与根因定位（基于现网 `wireplumber 0.5.19` / `pipewire 1.6.12` / `bluez 5.88` 只读核查）：**
+  1. **MPRIS 暂停覆盖不全**：WirePlumber 内置 `mpris-pause.lua` 仅对与被移除蓝牙 sink 存在活跃链路且 `match-pid` 祖先 PID 匹配的 MPRIS 播放器发 `Pause`，会漏掉无 MPRIS 的应用（游戏/Proton、`droidloom` Android 容器流、WebAudio、`mpv` 无 MPRIS 模式）以及多进程辅助模式（如 `plasma-browser-integration-host` 与浏览器音频进程分离）。
+  2. **断开自动静音未开启且条件过窄**：现网 `device.routes.mute-on-bluetooth-playback-removed` 默认为 `false`；且即便开启，内置 `automute-alsa-routes.lua` 仅在 `node-removed` 瞬间蓝芽 sink 仍严格处于 `"running"` 态时触发，当 A2DP 传输先掉线（`terminated unexpectedly`）使节点退回 `idle`/`suspended` 再移除或断开前刚暂停时即失效。
+  3. **连接重连窗口可被新流抢占**：`rescan.lua` 在 `bluez5` 节点移除后虽延迟 `2000 ms` 重扫描，但任意新流加入（`linking/session-item-added`）会立刻清零定时器，且 `linking/linkable-added-immediate` 会绕过 `rescan-for-linking` 直接将流连回未静音的 `Built-in Audio Speakers`。
+  4. **连接时未按 Android 逻辑自动切为最新设备**：若 `default.configured.audio.sink` 先前停留在 `alsa_output.platform-sound.HiFi__Speaker__sink`（`find-selected-default-node.lua` 优先级 `30000+`），新接入的无线耳机（`priority.session = 1010`）无法自动接管为默认输出。
+- **实现与离线验证（`离线通过`）：**
+  1. 新增纯状态机模块 [opd2413-bt-policy-core.lua](../device/audio/wireplumber/opd2413-bt-policy-core.lua)（`M.new(actions, opts)`，无 WirePlumber 全局依赖）与事件挂钩脚本 [bt-audio-policy.lua](../device/audio/wireplumber/bt-audio-policy.lua)、配置文件 [60-opd2413-bt-audio.conf](../device/audio/wireplumber/60-opd2413-bt-audio.conf)：
+     - **连接/Profile 切换**：新蓝牙耳机接入（`device` 首次出现 `Audio/Sink`）立即调用 `default-nodes-api` `set-default-configured-node-name` 切换默认输出；`1200 ms` 宽限窗内同设备 A2DP ↔ HFP 切换不断音、不静音扬声器、不暂停媒体并平滑保持默认输出；
+     - **断开防外放（Android `ACTION_AUDIO_BECOMING_NOISY` + 扬声器兜底静音）**：当活跃或默认蓝牙 sink 断开且无其他外部音频输出（另一蓝牙耳机或 USB 外置声卡）可用时，在 `select-target` 与 `rescan-for-linking` 前挂起音频流重连，**先**静音内置 ALSA 扬声器路由（`device:set_param("Route", ... mute = true)`），**再**暂停全部活跃 MPRIS 播放器（设 `800 ms` 超时兜底防卡死播放器死锁，完成后经 `300 ms` settle 释放链路挂起），并在实际执行静音时发送一条桌面提示（避免与 `50-opd2413-bt-roles.conf` 及 `OnePlus Pencil` 冲突）。
+  2. 更新 [opd2413-audio.spec](../packaging/opd2413-audio/opd2413-audio.spec) 与 [tools/build-device-rpms.sh](../tools/build-device-rpms.sh)（新增可选第 3 参数筛选单包构建）。
+  3. 离线测试 [tests/bt-audio-policy-test.sh](../tests/bt-audio-policy-test.sh) + [tests/bt-audio-policy-test.lua](../tests/bt-audio-policy-test.lua) 通过：`wpexec` 下 12/12 状态机单测全过（覆盖新耳机抢占默认输出、先静音后暂停顺序、无 MPRIS 游戏/容器流、`suspended`/`idle` 状态断开、`1200 ms` 宽限窗、`off` profile、A2DP↔HFP 切换零误杀、手动切回扬声器不误触发、双外设共存、卡死 MPRIS 超时、已静音抑制重复通知及设备分类谓词），`liblua-5.5` 语法校验与 `libwireplumber-0.5` `wp_conf_open` 三段配置解析均通过。
+  4. 构建产出 `out/rpmbuild/RPMS/noarch/opd2413-audio-0.1-13.noarch.rpm`（SHA-256 `e58504cebd0488c0ab8cb026a0ed6ea2f574d7c47cf591b6ceda10fcf86f0299`），`rpm -qlp` / `rpm -qp --requires` 校验无误（未新增 `wireplumber` 强依赖）。
+- **预装机写入范围与真机验收判据（待用户确认后执行，本轮未触碰现网系统）：**
+  1. **写入范围**：`sudo dnf --disablerepo='*' upgrade -y out/rpmbuild/RPMS/noarch/opd2413-audio-0.1-13.noarch.rpm` 升级设备上的 `opd2413-audio` 包，并执行 `systemctl --user restart wireplumber.service` 使新脚本与配置生效（不触碰 ESP、内核、U-Boot 或 Android 分区）。
+  2. **真机验收判据**：
+     - `rpm -q opd2413-audio = opd2413-audio-0.1-13.noarch`、`rpm -V opd2413-audio` 零异常、`systemctl --user is-active wireplumber.service = active` 且 `journalctl --user -u wireplumber` 零 Lua/循环依赖报错；
+     - 连接 `OPPO Enco Air5 Pro` 后自动成为 `wpctl status` 默认输出；
+     - 播放媒体（Firefox/MPRIS 及无 MPRIS 音频流）期间断开耳机（放入充电盒关盖或主动断开），内置扬声器自动静音（`[MUTED]`）且 MPRIS 播放器暂停，零意外外放声音，并收到断开提示通知；
+     - 蓝牙通话切 HFP/A2DP 或连接前已手动切回扬声器再断开耳机时不误触发静音/暂停；`opd-netshare` 角色隔离（`50-opd2413-bt-roles.conf`）与 `OnePlus Pencil` 不受影响。
+- **实机部署与真机验收（`2026-12-08 09:38–16:05`，`真机通过`）：**
+  - 经用户确认后执行 `dnf --disablerepo='*' upgrade -y` 升级至 `opd2413-audio-0.1-13.noarch`（`rpm -V opd2413-audio` 零异常）并重启用户级 `wireplumber.service`（`active`）；实机复核 `wpctl settings` 生效 `linking.pause-playback = true`、`device.routes.mute-on-alsa-playback-removed = true`、`device.routes.mute-on-bluetooth-playback-removed = false`，`journalctl --user -u wireplumber` 零 Lua/配置/循环依赖报错，`bluetoothd` 仅重注册 `A2DPSource` 端点（`50-opd2413-bt-roles.conf` 角色隔离保持完整），`systemctl is-system-running = running`、`Enforcing` 零新增 AVC；
+  - 用户使用 OPPO 无线耳机完成两轮连接/断开实测（`12:56–12:57` 与 `12:59–13:32`）：`wireplumber` 零脚本或策略报错，`Built-in Audio Speakers` 在断开后保持自动静音（`[MUTED]`），`opd-netshare` 不受影响，用户已确认提交并推送。
