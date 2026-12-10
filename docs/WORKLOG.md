@@ -3233,3 +3233,19 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
     - 采样最大抖动 `max dt = 0.1297 s`（对比 `-52` 的 `3.649 s` 整机停顿）；
     - 用户体感流畅、零卡死；journal 零 `The main thread was hanging temporarily!`、`Wait failed`、`EBUSY`、`swapchain`、OOM 或 SELinux AVC，`systemctl is-system-running = running`。
   - 已按用户确认执行 `boot-select default fedora-7.2.15-53.opd2413.conf` 固化为默认启动内核（保留 `-52`/`-51` 作回退，`KSHIM.CHO` SHA-256 与 `1 extent found` 不变，ESP `370M / 512M`）。
+
+### 内置 UFS 4.0 I/O 调度器确定性固化（`opd2413-device-0.1-18`，预期与判据）
+
+- **问题现象**：内置 Samsung UFS 4.0（`1d84000.ufs`，9 队列 MCQ，`rotational=0`）受 Fedora 默认 `/usr/lib/udev/rules.d/60-block-scheduler.rules`（无条件对 `sd*[!0-9]` 写 `bfq`）影响，在每次开机时与 UFS 探测竞态：抢赢则把 `sda` 切到 `bfq`（引发 `bfq_better_to_idle` 与高写尾延迟），抢输则报 `Device or resource busy` 留在 `mq-deadline`，导致同机不同开机及各 LUN（`sda`–`sdf`）调度器漂移（如 `sda/sdc/sdd/sde = [mq-deadline]`、`sdb/sdf = [bfq]`）。
+- **改动方案**：在 `opd2413-device-0.1-18` 新增 [device/udev/65-opd2413-ufs-scheduler.rules](../device/udev/65-opd2413-ufs-scheduler.rules)（排在 `60-block-scheduler.rules` 之后，严格限定 `DEVPATH=="*/1d84000.ufs/*"` 且 `ATTR{queue/rotational}=="0"`，不触碰外接 USB 盘），并在 [device/tmpfiles.d/50-opd2413-mm.conf](../device/tmpfiles.d/50-opd2413-mm.conf) 加 `w-` 兜底行，将全部内置 UFS LUN 确定性设为 `mq-deadline`（在无 `CONFIG_BLK_WBT` 下兼顾多队列与交互读优先防饿死）。
+- **验收判据**：
+  1. 离线：`opd2413-device-0.1-18.noarch.rpm` 文件清单相对 `0.1-17` 仅新增 `/usr/lib/udev/rules.d/65-opd2413-ufs-scheduler.rules`，`udevadm verify` 零报错；
+  2. 在线：升级安装后 `rpm -V opd2413-device` 零异常，`udevadm control --reload` + `udevadm trigger --action=change --subsystem-match=block` 与 `systemd-tmpfiles --create` 后 `sda`–`sdf` 全部切为 `[mq-deadline]`，SELinux `Enforcing` 零新增 AVC；
+  3. 冷启动（因改动 `udev`/`tmpfiles` 启动路径，必须冷启动后才可升为 `真机通过`）：重启后无需手动触发，全部内置 UFS LUN（`sda`–`sdf`）直接处于 `[mq-deadline]`、`0 failed`、SELinux 零 AVC。
+- **离线构建与在线验证结果（`2026-12-10 19:15`，`真机启动`，待冷启动验收）：**
+  - `udevadm verify device/udev/65-opd2413-ufs-scheduler.rules` 通过（`Success: 1, Fail: 0`）；构建 `opd2413-device-0.1-18.noarch.rpm`（SHA-256 `e29224b99fd68f822366415405e4b5985362ebe68706adba68b8d3d0af3651db`），相对 `0.1-17` 文件清单仅新增 `/usr/lib/udev/rules.d/65-opd2413-ufs-scheduler.rules`。
+  - 升级安装 `opd2413-device-0.1-18.noarch` 后 `rpm -V opd2413-device` 零输出；仅凭 `udevadm control --reload` + `udevadm trigger --action=change --subsystem-match=block --property-match=DEVTYPE=disk` 即将此前漂移至 `[bfq]` 的 `sdb`/`sdf` 切回 `[mq-deadline]`，全部 6 个内置 UFS LUN（`sda`–`sdf`）均处于 `[mq-deadline]`；`systemd-tmpfiles --create /usr/lib/tmpfiles.d/50-opd2413-mm.conf` 零报错通过；核对 `lsinitrd` 确认 `60-block-scheduler.rules` 不在 initrd 内（无需重建 initramfs/触碰 ESP）；SELinux `Enforcing` 零新增 AVC、`systemctl is-system-running = running`。
+- **冷启动实机验收（`2026-12-10 19:25`，`真机通过`）：**
+  - 默认启动项直接冷启动进入 `7.2.15-53.opd2413`（`booted_entry = loader_default = fedora-7.2.15-53.opd2413.conf`、`pending_next = null`），`opd2413-device-0.1-18.noarch`（`rpm -V` 零异常）；
+  - 无需手动触发，全部 6 个内置 UFS LUN（`sda`–`sdf`，`rot=0`）均为 `[mq-deadline]`（日志亦印证 `65-opd2413-ufs-scheduler.rules` 与 `systemd-tmpfiles-setup.service` 双保险覆盖了 `60-block-scheduler.rules` 的 `bfq` 改写与早期 `EBUSY`）；
+  - 其余参数全部保持生效（`eviction_can_block = N`、`enable_eviction = Y`、`THP defrag = [never]`、KWin `MemorySwapMax = 0`、`zram0 = lz4`），`systemctl is-system-running = running`，系统与用户服务均 `0 failed`，SELinux `Enforcing` 且 `ausearch -m avc -ts boot` 零匹配。

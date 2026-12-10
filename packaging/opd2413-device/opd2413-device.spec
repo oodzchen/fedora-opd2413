@@ -39,6 +39,7 @@ install -D -m 0755 %{srcdir}/libexec/boot-select %{buildroot}/usr/libexec/opd241
 install -D -m 0755 %{srcdir}/libexec/pstore-keep %{buildroot}/usr/libexec/opd2413/pstore-keep
 install -D -m 0755 %{srcdir}/libexec/lid-input %{buildroot}/usr/libexec/opd2413/lid-input
 install -D -m 0755 %{srcdir}/libexec/lid-suspend %{buildroot}/usr/libexec/opd2413/lid-suspend
+install -D -m 0644 %{srcdir}/udev/65-opd2413-ufs-scheduler.rules %{buildroot}/usr/lib/udev/rules.d/65-opd2413-ufs-scheduler.rules
 install -D -m 0644 %{srcdir}/udev/90-opd2413-ufs-guard.rules %{buildroot}/usr/lib/udev/rules.d/90-opd2413-ufs-guard.rules
 install -D -m 0644 %{srcdir}/udev/90-opd2413-pogo-keyboard.hwdb %{buildroot}/usr/lib/udev/hwdb.d/90-opd2413-pogo-keyboard.hwdb
 install -D -m 0644 %{srcdir}/environment.d/60-opd2413-video.conf %{buildroot}/usr/lib/environment.d/60-opd2413-video.conf
@@ -73,6 +74,7 @@ install -D -m 0644 %{srcdir}/systemd/zram-generator.conf.d/90-opd2413.conf %{bui
 
 %files
 /usr/libexec/opd2413
+/usr/lib/udev/rules.d/65-opd2413-ufs-scheduler.rules
 /usr/lib/udev/rules.d/90-opd2413-ufs-guard.rules
 /usr/lib/udev/hwdb.d/90-opd2413-pogo-keyboard.hwdb
 /usr/lib/environment.d/60-opd2413-video.conf

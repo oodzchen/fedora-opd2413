@@ -1,0 +1,7 @@
+# OnePlus Pad 2 Pro: override Fedora's 60-block-scheduler.rules (which tries to
+# force all sd* disks to bfq and races with UFS 4.0 MCQ probe). Keep all
+# internal non-rotational 1d84000.ufs LUNs deterministically on mq-deadline
+# without touching external USB disks.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", \
+  KERNEL=="sd*[!0-9]", DEVPATH=="*/1d84000.ufs/*", \
+  ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
