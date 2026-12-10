@@ -161,3 +161,6 @@
 2460-power-supply-cps8601-emit-uevents-for-attach-soc-and.patch
 2461-Input-nt36536-enable-pen-scan-by-default-and-clean-up.patch
 2462-Input-nt36536-fix-pen-tilt-palm-rejection-and-sensit.patch
+
+# DRM MSM shrinker blocking control: allow disabling active_purge/active_evict waits
+2463-drm-msm-gem-Add-modparam-to-disable-shrinker-blockin.patch
