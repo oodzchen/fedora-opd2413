@@ -20,7 +20,7 @@ from typing import Any
 
 # qcom_battmgr enforces a ~55 % minimum stop threshold on SM8750.
 CHARGE_FLOOR = 55
-PROFILES = ("silent", "balanced", "sustained", "performance")
+PROFILES = ("silent", "balanced", "sustained", "gaming", "performance")
 
 
 class Sysfs:
@@ -237,6 +237,13 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
             candidates = [f for f in avail_freqs if f <= 3_520_000]
             cap = candidates[-1] if candidates else avail_freqs[0]
             sf.write(pol / "scaling_max_freq", cap)
+        elif profile == "gaming" and avail_freqs:
+            # GPU-heavy 3D fanless sweet-spot: keep Perf <= 3.08 GHz and
+            # Prime <= 3.29 GHz so passive thermal headroom stays with Adreno 830.
+            limit = 3_290_000 if is_prime else 3_080_000
+            candidates = [f for f in avail_freqs if f <= limit]
+            cap = candidates[-1] if candidates else avail_freqs[0]
+            sf.write(pol / "scaling_max_freq", cap)
         elif hw_max:
             sf.write(pol / "scaling_max_freq", hw_max)
 
@@ -254,6 +261,14 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
                 sf.write(gpu_dir / "max_freq", cap)
             elif profile == "balanced":
                 pass
+            elif profile == "gaming":
+                # Keep GPU in its efficiency sweet-spot (443..900 MHz): avoids
+                # 160 MHz downclock stutters and the 1050/1100 MHz heat cliff.
+                cap_candidates = [f for f in freqs if f <= 900_000_000]
+                cap = cap_candidates[-1] if cap_candidates else hi
+                floor = next((f for f in freqs if f >= 443_000_000), lo)
+                sf.write(gpu_dir / "max_freq", cap)
+                sf.write(gpu_dir / "min_freq", min(floor, cap))
             elif profile in ("sustained", "performance"):
                 floor = next((f for f in freqs if f >= 443_000_000), lo)
                 sf.write(gpu_dir / "min_freq", floor)

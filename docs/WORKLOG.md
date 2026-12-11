@@ -3293,3 +3293,23 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   2. 系统与用户服务均 `0 failed`、`systemctl is-system-running = running`，SELinux `Enforcing` 且 `ausearch --input-logs -m avc -ts boot` 零匹配；全部关键配置保持生效：`sda`–`sdf` 全 `[mq-deadline]`、`eviction_can_block = N`、`enable_eviction = Y`、`THP defrag = [never]`、`zram0 = [lz4]`、`btrfs device stats /` 全 `0`。
   3. 复测 7 轮 `s2idle`（3 轮基线 `rtcwake -m freeze -s 5` + 3 轮 `131 MiB` 活跃 `/var/swap/swapfile` `rtcwake -m freeze -s 6` + 1 轮完整 `rtcwake -m no -s 10 && systemctl suspend`）：`suspend_stats: success=7, fail=0`，全部 4 个独立 `32 MiB` swapfile 分片与全量 `128 MiB` 读回均 `SHA-256 OK`，全程零 `Read-error on swap-device`、零 `ufshcd`/SCSI/Btrfs 报错；结束后已复核 `pm_print_times = 0`、无残留 tracefs 实例、`swapon --show` 归 `0B`。
   4. 经用户确认已执行 `boot-select default fedora-7.2.15-54.opd2413.conf` 并 `sync` 固化为默认启动内核（保留 `-53`、`-52` 作回退，`/boot/efi/KSHIM.CHO` SHA-256 `5ff00a9b...` 与 `1 extent found` 不变，ESP `370M / 512M`，SELinux `Enforcing` 零 AVC）。
+
+### 阶段 4《艾尔登法环》（DX12 / ARM64EC）专项极限调优与 `opd2413-gaming-0.1-8` 升级
+
+- **现网基线核查（`7.2.15-54.opd2413` + `mesa-vulkan-drivers-26.2.8` + `opd2413-gaming-0.1-7`）：**
+  - 查得 4 处直接制约《艾尔登法环》（AppID `1245620`，DX12 / VKD3D-Proton）稳态帧率与 1% Low 的配置问题：（1）Steam 启动项未启用 `FEX_SMCCHECKS=none`，Arxan 防篡改与 FEX 默认 `mtrack` 叠加产生周期性卡顿；（2）`GraphicsConfig.xml` 中 `Auto-detectBestRenderingSettings=ON` 且 `GrassQuality=MEDIUM`；（3）Mesa 着色器缓存已达 `627 MiB`，逼近 `1 GiB` 默认上限；（4）未启用无风扇降热档位与插电旁路供电，且原 `proton-cachyos-11.0-20261015-slr-arm64` 内置 `FEX-2610-25-g5285020`。
+- **改动内容与离线验证：**
+  1. **`opd2413-gaming-0.1-8.noarch`**（SHA-256 `364456f2061760f74ed6c70035bae6c52c2200a117de59ee5160c681e62ecfc9`）：
+     - [61-opd2413-gaming.conf](../packaging/opd2413-gaming/src/environment.d/61-opd2413-gaming.conf) 新增 `MESA_SHADER_CACHE_MAX_SIZE=8G`；
+     - [opd-game](../packaging/opd2413-gaming/src/bin/opd-game) 新增 `--no-smc`（`FEX_SMCCHECKS=none`）、`--dx12-opt`（`VKD3D_CONFIG=nodxr`、`PROTON_VKD3D_LOWLATENCY=1`、`PROTON_LOCAL_SHADER_CACHE=1`）、`--fps-limit N`（`VKD3D_FRAME_RATE`/`DXVK_FRAME_RATE`），并在 `balanced`/`fast`/`fastest` 默认导出 `MESA_SHADER_CACHE_MAX_SIZE=8G`、`FEX_MULTIBLOCK=1`、`FEX_SILENTLOG=1`、`FEX_OUTPUTLOG=no`；
+     - [opd-power](../packaging/opd2413-gaming/src/bin/opd-power) 新增无风扇重 GPU 稳态档 `gaming`（`policy0 <= 3072 MHz`、`policy6 <= 3283 MHz`、GPU `443..900 MHz` + `16 ms` 轮询），把被动散热预算向 Adreno 830 倾斜；
+     - [gaming-test.sh](../tests/gaming-test.sh) 补齐全部新选项与 `gaming` 档位单测并通过（`PASS: opd2413-gaming offline tests`）。
+  2. **新版 ARM64EC Proton 并排部署**：通过 [install-proton-arm.py](../tools/gaming/install-proton-arm.py) 安装 `GE-Proton11-17-aarch64`（保留原 `proton-cachyos-11.0-20261015-slr-arm64` 作回退），内置 `FEX-2612-2-g18f5d52` 与 `vkd3d-proton v3.2-GE-Proton`；临时前缀实测 `ntsync: up and running.` 与 `cmd.exe` 输出 `GE_PROTON_ARM64EC_OK`（`SELinux Enforcing` 零 AVC）。
+  3. **游戏与运行态调优**：备份并更新《艾尔登法环》`GraphicsConfig.xml`（保持 `UTF-16LE` 编码，设 `Auto-detectBestRenderingSettings=OFF`、`GrassQuality=LOW`）、Steam `CompatToolMapping` 单独为 `1245620` 绑定 `GE-Proton11-17-aarch64`、`LaunchOptions` 升级为 `PROTON_DISABLE_HIDRAW=1 opd-game --wayland --no-smc --dx12-opt --uclamp 224 --mangohud fastest %command%`，对 Mesa/Steam 着色器缓存目录设置 Btrfs `chattr +m`（`NOCOMPRESS`）；实时应用 `opd-power profile gaming`、`opd-power bypass on`（`95%..98%`）与面板 `120 Hz` 模式（整除 60 / 40 / 30 FPS）。
+- **实玩复盘与 `opd2413-gaming-0.1-9` 快速修正（`2026-12-11`）：**
+  - 用户反馈三项实测现象并经硬件计数器与源码全量定位：（1）`GE-Proton11-17-aarch64/proton:2832` 在启用 `--wayland` 且加载 Steam 覆盖层时错误覆写 `VK_IMPLICIT_LAYER_PATH`（而非 `VK_ADD_IMPLICIT_LAYER_PATH`）导致 MangoHud 隐式层被屏蔽，同时 KWin `2.5x` 分数缩放下 `winewayland.drv` 在无边框模式锁死逻辑尺寸（`1084`/`724`）并在切分辨率时引发撕裂闪烁；（2）外接小风扇散热下，硬件 `GPU trans_stat`（`900 MHz` 顶满 `1,207 s`）与 `policy6`/`policy0` `time_in_state`（`3283 MHz` `1,046 s`、`3072 MHz` `891 s`）证实 `gaming` 档封顶制约了满血算力，同时 `--dx12-opt` 里的 `PROTON_LOCAL_SHADER_CACHE=1` 弃用了已有 `627 MiB` 全局着色器缓存（新建 `34 MiB` 空缓存）致游戏内边玩边编译着色器与 FEX JIT，拉高 CPU 温度至 `90°C`（`trip0`）并伴随 `winepulse` 音频欠载变调/卡顿。
+  - 升级安装 **`opd2413-gaming-0.1-9.noarch`**（SHA-256 `4592db8f80352fd2c1d079a6eebd1ae15bab40eecdc3ed4b7bd109d3320fad87`，`tests/gaming-test.sh` 全通、`rpm -V` 正常、`SELinux Enforcing` 零 AVC）：
+    - [opd-game](../packaging/opd2413-gaming/src/bin/opd-game) 默认导出 `PULSE_LATENCY_MSEC=60`（匹配 PipeWire `1024/48000` 量子底限，根治高载音频欠载变调/爆音）；`--dx12-opt` 移除 `PROTON_LOCAL_SHADER_CACHE=1` 以复用全局 8 GiB 着色器缓存；`--wayland` 配合 `--mangohud` 时自动加 `DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER=1` 防止覆盖 `VK_IMPLICIT_LAYER_PATH`。
+  - 实时已切为 `opd-power profile performance`（CPU `3532/4089 MHz` + GPU `443..1100 MHz` 满血解除封顶）与 `opd-power bypass on --level 80`（避免高载微掉电触发 95% 重新充电发热）；用户随后实测确认 `GE-Proton11-17-aarch64` 存在 ARM64EC 音频断流与 X11 无法全屏回归，切回 `proton-cachyos-11.0-20261015-slr-arm64` + `--gamescope` 方案后声音、全屏与 MangoHud 均正常，720p 最低画质最高 40+ FPS、1080p 不足 30 FPS 且 CPU/GPU 接近 100°C 触及机身散热墙。
+
+
