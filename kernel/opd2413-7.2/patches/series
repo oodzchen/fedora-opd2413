@@ -164,3 +164,7 @@
 
 # DRM MSM shrinker blocking control: allow disabling active_purge/active_evict waits
 2463-drm-msm-gem-Add-modparam-to-disable-shrinker-blockin.patch
+
+# UFS s2idle resume recovery: schedule EH on WLUN resume failure and guard unconfigured MCQ polling
+2464-scsi-ufs-core-Schedule-EH-on-WLUN-resume-failure.patch
+2465-scsi-ufs-core-Skip-polling-unconfigured-MCQ-queues-i.patch

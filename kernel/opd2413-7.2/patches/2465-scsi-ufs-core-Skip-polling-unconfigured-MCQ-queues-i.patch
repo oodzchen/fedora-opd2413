@@ -1,0 +1,60 @@
+From: Stanley Jhu <stanleyjhu@google.com>
+Date: Mon, 23 Mar 2026 00:00:00 +0000
+Subject: [PATCH] scsi: ufs: core: Skip polling unconfigured MCQ queues in error handler
+
+In MCQ mode, ufshcd_err_handler() can poll completion queues that a
+failed reset left unconfigured:
+
+1. A reset during PM resume (e.g. __ufshcd_wl_resume() ->
+   ufshcd_reset_and_restore() on spm_lvl=5) stops/resets the host
+   controller, resetting hardware CQ pointers to 0 while software
+   hwq->cq_head_slot remains non-zero, and fails during link startup
+   before ufshcd_config_mcq() reconfigures the MCQ queues.
+2. ufshcd_err_handler() calls ufshcd_complete_requests(hba, false),
+   which polls unconfigured completion queues, logs "Abnormal CQ entry!"
+   for empty slots, and writes head pointers of unconfigured queues.
+
+Check ufshcd_err_handling_should_stop(hba) under host_lock right after
+preparation, and skip ufshcd_complete_requests() when error handling is
+going to stop, the HBA is inactive, or the link is still off (MCQ queues
+not yet reconfigured).
+
+Based on upstream patches from Stanley Jhu <stanleyjhu@google.com>
+(syzbot series 5b180d94-2e23-405f-801b-621f933b605e), extended with the
+!ufshcd_is_link_off(hba) guard for Link Startup failures after HCE enable.
+
+Fixes: ab248643d3d6 ("scsi: ufs: core: Add error handling for MCQ mode")
+Signed-off-by: Stanley Jhu <stanleyjhu@google.com>
+---
+ drivers/ufs/core/ufshcd.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 222222222222..333333333333 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -6914,6 +6914,7 @@ static void ufshcd_err_handler(struct work_struct *work)
+ 	unsigned long flags;
+ 	bool needs_restore;
+ 	bool needs_reset;
++	bool stop;
+ 	int pmc_err;
+ 
+ 	hba = container_of(work, struct ufs_hba, eh_work);
+@@ -6957,10 +6958,13 @@ static void ufshcd_err_handler(struct work_struct *work)
+ 
+ 	spin_lock_irqsave(hba->host->host_lock, flags);
+ 	ufshcd_set_eh_in_progress(hba);
++	/* A PM callback in the preparation above may have reset the host. */
++	stop = ufshcd_err_handling_should_stop(hba);
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 
+ 	/* Complete requests that have door-bell cleared by h/w */
+-	ufshcd_complete_requests(hba, false);
++	if (!stop && ufshcd_is_hba_active(hba) && !ufshcd_is_link_off(hba))
++		ufshcd_complete_requests(hba, false);
+ 	spin_lock_irqsave(hba->host->host_lock, flags);
+ again:
+ 	needs_restore = false;
+-- 
+2.52.0

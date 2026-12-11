@@ -5,9 +5,11 @@
 
 ## 唯一的下一步
 
-**暂无未决阻塞。** `kernel-opd2413-7.2.15-53.opd2413`（默认内核）与 `opd2413-device-0.1-18`（含 `msm.eviction_can_block=0` 与内置 UFS 4.0 `mq-deadline` 固化）均已完成冷启动实机验收（`真机通过`）。待用户按需决定是否将 `opd2413-device-0.1-18` 变更提交并推送到远端。
+**暂无未决阻塞。** `kernel-opd2413-7.2.15-54.opd2413`（含上游 UFS WLUN 唤醒失败自动调度 EH 与 MCQ 队列保护补丁 `2464`–`2465`）已完成冷启动与 7 轮含活跃 `/var/swap/swapfile` `s2idle` 实机验收（`真机通过`）并固化为默认启动内核（保留 `-53`/`-52` 回退）。
 
 ## 最近进展
+
+- 2026-12-11 合盖 `s2idle` 唤醒刷 `Read-error on swap-device` 排查与 UFS 唤醒恢复修复（`kernel-opd2413-7.2.15-54.opd2413`，`真机通过`，见 [WORKLOG.md](WORKLOG.md#2026-12-11)）：只读取证确认 `boot -1` 走的是 `s2idle`（`00:15:28`）而非 hibernate，唤醒后 `journald` 零日志落盘且 `vmlinuz` 唯一匹配穿透 `loglevel=3` 的 `<1>` 告警为 `mm/page_io.c` `Read-error on swap-device`，指向底层 UFS（`1d84000.ufs`）在 `spm_lvl=5` 唤醒复位偶发失败；源码定位到当前 `7.2.15` `drivers/ufs/core/ufshcd.c` 缺失上游 WLUN resume 失败恢复，合入 [2464](../kernel/opd2413-7.2/patches/2464-scsi-ufs-core-Schedule-EH-on-WLUN-resume-failure.patch)（Brian Kao，失败时将 `UFSHCD_STATE_ERROR` 置回 `UFSHCD_STATE_RESET` 并调度 `ufshcd_force_error_recovery()`，使恢复期 I/O 排队重试而非直接返 `DID_ERROR` 永久死盘）与 [2465](../kernel/opd2413-7.2/patches/2465-scsi-ufs-core-Skip-polling-unconfigured-MCQ-queues-i.patch)（Stanley Jhu，EH 跳过未重配 MCQ 队列轮询）。`-54` 已通过 `boot-select next` 冷启动并完成 7 轮 `s2idle`（含 `131 MiB` 活跃 Btrfs `/var/swap/swapfile` 与 `systemctl suspend`、全量 SHA-256 读回校验）实机验收，`0 failed`、`Enforcing` 零 AVC，并已 `boot-select default` 固化为默认内核。
 
 - 2026-12-10 内置 UFS 4.0 I/O 调度器固化（`opd2413-device-0.1-18`，`真机通过`，见 [WORKLOG.md](WORKLOG.md#2026-12-10)）：排查发现 Fedora 默认 `60-block-scheduler.rules` 与内置 `1d84000.ufs`（9 队列 MCQ）开机探测竞态，致各 LUN 在 `[bfq]`/`[mq-deadline]` 间随机漂移。新增 `65-opd2413-ufs-scheduler.rules`（限定 `1d84000.ufs` 且 `rotational=0`）与 `50-opd2413-mm.conf` `w-` 兜底；冷启动实测 `sda`–`sdf` 全部自动为 `[mq-deadline]`、`rpm -V` 与 SELinux AVC 均零异常、`0 failed`。
 - 2026-12-10 Firefox 网页触发整桌面定格根因定位与修复验收（`kernel-opd2413-7.2.15-53.opd2413` + `opd2413-device-0.1-17`，`真机通过`，见 [WORKLOG.md](WORKLOG.md#2026-12-10)）：临时 tracefs/kprobe 指针精确匹配锁定根因为 Firefox `Renderer`/`firefox:gdrv0` 在 `msm_ioctl_gem_submit()` 持 `dma_resv` 锁期间为 GEM 分配 shmem 页触发直接回收，重入 `msm_gem_shrinker_scan() → active_evict/active_purge → dma_resv_wait_timeout(40 ms × N)`，锁死 `gpu-worker`（`2.4–7.0 s`）及 `kswapd0` 等 12 个进程。合入上游 Rob Clark 补丁 [2463](../kernel/opd2413-7.2/patches/2463-drm-msm-gem-Add-modparam-to-disable-shrinker-blockin.patch)（`eviction_can_block`）并在 `50-opd2413-mm.conf` 置 `0`（保留非阻塞空闲 GEM 回收）；冷启动重压实测（`pgscan_direct = 162 万` 页、`allocstall = 11,330` 次）下 `gpu-worker` 最长 `D` 降至 `0.125 s`、KWin `memory PSI = 0 ms`、零卡死、零日志报错，并已 `boot-select default` 固化 `-53` 为默认启动内核。
@@ -79,7 +81,7 @@ M2 剩下的被动观察项：开机提示音毛刺再出现时当场取证；�
 
 ## 当前阻塞
 
-没有全局阻塞。默认启动内核已固化为已验收的 `7.2.15-53.opd2413`（保留 `7.2.15-52.opd2413` 与 `7.2.15-51.opd2413` 作回退，已卸 `-50`），ESP 为 `370M / 512M`（`143M` 空闲）。Fedora 45 KDE 正常运行。
+没有全局阻塞。默认启动内核已固化为已验收的 `7.2.15-54.opd2413`（保留 `7.2.15-53.opd2413` 与 `7.2.15-52.opd2413` 作回退，已卸 `-51`），ESP 为 `370M / 512M`（`143M` 空闲）。Fedora 45 KDE 正常运行。
 
 已知的坑：
 
@@ -97,15 +99,14 @@ M2 剩下的被动观察项：开机提示音毛刺再出现时当场取证；�
 3. 改了 `device/` 或任何 spec，按 [BUILD.md](BUILD.md) 重新构建、跑离线测试，再拷到平板用 `dnf install ./*.rpm` 装。
 4. 关机会自动重新开机（插着电时）。需要冷启动验证时可以直接经 SSH `systemctl poweroff`，约 40 秒后回来。
 
-## 设备状态（2026-12-10）
+## 设备状态（2026-12-11）
 
-- 12-10 已冷启动运行默认内核 `7.2.15-53.opd2413` 与 `opd2413-device-0.1-18`（均 `真机通过`：`sda`–`sdf` 全部 `[mq-deadline]`、`eviction_can_block = N`、`enable_eviction = Y`、`THP defrag = [never]`、KWin `MemorySwapMax = 0`、`0 failed`、SELinux 零 AVC，`KSHIM.CHO` 不变）。
-- 当前运行：Fedora 45 KDE，`uname -r` 为已验收的 **`7.2.15-52.opd2413`**（`2440`–`2462`），`loader_default` 已固化为 **`7.2.15-52.opd2413`**（保留 **`7.2.15-51.opd2413`** 与 **`7.2.15-50.opd2413`** 作回退）；另有 **`opd2413-stylus-0.4-3.noarch`** 与 **`opd2413-gaming-0.1-7.noarch`**，以及用户态 Steam ARM64 + `Proton-CachyOS arm64` + `fex-emu 2604` + `gamescope 3.16.31` + Zaviya `MangoHud v0.8.4` + `libappindicator`。
-- systemd-boot：`kshim_remembered: "Fedora"`，`loader_default = "fedora-7.2.15-52.opd2413.conf"`，`booted_entry = "fedora-7.2.15-52.opd2413.conf"`，`pending_next: null`；平板当前已装条目保留 `fedora-7.2.15-50.opd2413`、`fedora-7.2.15-51.opd2413` 与 `fedora-7.2.15-52.opd2413`（`-49` 已卸载）。
-  ESP `/dev/sda16` 总计 512M、已用 370M、空闲 143M（73 %）。固定路径 `/dtbs/qcom/sm8750-oneplus-pad2pro.dtb` 为 7.2.15 构建产出，`KSHIM.CHO` 保持 `1 extent found` 且写前后 SHA-256 一致。
+- 12-11 已冷启动运行默认内核 `7.2.15-54.opd2413` + `opd2413-device-0.1-18`（`真机通过`：`sda`–`sdf` 全 `[mq-deadline]`、`eviction_can_block = N`、`enable_eviction = Y`、`THP defrag = [never]`、`zram0 = [lz4]`、7 轮含 `131 MiB` 活跃 swapfile `s2idle` 全通过、`0 failed`、SELinux `Enforcing` 零 AVC，已 `boot-select default` 固化）。
+- systemd-boot：`kshim_remembered: "Fedora"`，`booted_entry = "fedora-7.2.15-54.opd2413.conf"`，`loader_default = "fedora-7.2.15-54.opd2413.conf"`，`pending_next: null`；平板当前已装条目保留 `fedora-7.2.15-52.opd2413`、`fedora-7.2.15-53.opd2413` 与 `fedora-7.2.15-54.opd2413`（`-51` 已卸载）。
+  ESP `/dev/sda16` 总计 512M、已用 370M、空闲 143M（73 %）。固定路径 `/dtbs/qcom/sm8750-oneplus-pad2pro.dtb` 为 7.2.15 构建产出，`KSHIM.CHO` 保持 `1 extent found` 且写前后 SHA-256 一致（`5ff00a9b...`）。
 - `boot_b` = `07bf1b53…`（fedora1：菜单 ColorOS / Fedora / Fedora boot menu，倒计时 10 s，默认项仍是 ColorOS）；KSHIM.CHO 记住 Fedora。
   上一版 `492f2cdf…` 的整分区回读在主机 `private/bootflow-20261111/boot_b-readonly.img`。
-- 软件包：内核 `kernel-opd2413-7.2.15-53.opd2413`（当前运行 / 默认）、`kernel-opd2413-7.2.15-52.opd2413`（回退）与 `kernel-opd2413-7.2.15-51.opd2413`（回退），以及 `opd2413-stylus-0.4-3`（含 `stylus-daemon`、`stylus-notifier`、`opd-stylus`、`OPD Pen` Qt6 监控界面及 KDE 原生托盘）、`opd2413-firmware-16.0.10.600-3`、`opd2413-gaming-0.1-7`、`libinput-1.32.0-1.fc45.opd2413.2`、`opd2413-device-0.1-18`（固化 `THP defrag=never`、`msm.eviction_can_block=0`、内置 UFS `mq-deadline`、`watermark_scale_factor=150`、`page-cluster=0`、KWin `MemorySwapMax=0` 与 `zram0 lz4`）、`opd2413-audio-0.1-13`、`opd2413-sensors-0.1-1`、`opd2413-netshare-0.1-19`、`libcamera{,-ipa,-tools}-0.7.2-5.fc45.opd2413.4`、`python3-libcamera-0.7.2-5.fc45.opd2413.4`、`opd2413-camera-0.1-3`、`opd2413-face-0.1-14`、`polkit-kde-6.8.3-1.fc45.opd2413.2`、`kscreenlocker-6.8.3-1.fc45.opd2413.1`、`wireless-regdb-2026.09.03-1.fc45`、`showtime`（registry 在 `/var/lib/opd2413/sensors`），另装有 Fedora 官方 `fex-emu 2604`、`fex-emu-rootfs-fedora`、`fex-emu-thunks`、`gamescope 3.16.31`、`mangohud 0.8.3`、`gamemode 1.8.2`。`rpm -ivh --nosignature` 不受 `installonly_limit=2` 自动淘汰。
+- 软件包：内核 `kernel-opd2413-7.2.15-54.opd2413`（当前运行 / 默认）、`kernel-opd2413-7.2.15-53.opd2413`（回退）与 `kernel-opd2413-7.2.15-52.opd2413`（回退），以及 `opd2413-stylus-0.4-3`（含 `stylus-daemon`、`stylus-notifier`、`opd-stylus`、`OPD Pen` Qt6 监控界面及 KDE 原生托盘）、`opd2413-firmware-16.0.10.600-3`、`opd2413-gaming-0.1-7`、`libinput-1.32.0-1.fc45.opd2413.2`、`opd2413-device-0.1-18`（固化 `THP defrag=never`、`msm.eviction_can_block=0`、内置 UFS `mq-deadline`、`watermark_scale_factor=150`、`page-cluster=0`、KWin `MemorySwapMax=0` 与 `zram0 lz4`）、`opd2413-audio-0.1-13`、`opd2413-sensors-0.1-1`、`opd2413-netshare-0.1-19`、`libcamera{,-ipa,-tools}-0.7.2-5.fc45.opd2413.4`、`python3-libcamera-0.7.2-5.fc45.opd2413.4`、`opd2413-camera-0.1-3`、`opd2413-face-0.1-14`、`polkit-kde-6.8.3-1.fc45.opd2413.2`、`kscreenlocker-6.8.3-1.fc45.opd2413.1`、`wireless-regdb-2026.09.03-1.fc45`、`showtime`（registry 在 `/var/lib/opd2413/sensors`），另装有 Fedora 官方 `fex-emu 2604`、`fex-emu-rootfs-fedora`、`fex-emu-thunks`、`gamescope 3.16.31`、`mangohud 0.8.3`、`gamemode 1.8.2`。`rpm -ivh --nosignature` 不受 `installonly_limit=2` 自动淘汰。
   内核 3（`7.2.6-3`）08:45 经用户同意卸载，它的包仍在主机 `out/rpms/`。
 - 7.3 测试内核、"M3 test" 和 "Log capture" 两个条目、ESP 上的 `opd2413-bootlog/` 已于 11-11 23:29 删除。
 - `/etc/modprobe.d/opd2413-pps.conf` 已删除（11-12）。`/etc/kernel/tries` 已删除。

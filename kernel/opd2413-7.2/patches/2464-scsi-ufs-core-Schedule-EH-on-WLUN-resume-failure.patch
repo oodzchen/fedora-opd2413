@@ -1,0 +1,38 @@
+From: Brian Kao <powenkao@google.com>
+Date: Fri, 23 Jan 2026 04:54:51 +0000
+Subject: [PATCH] scsi: ufs: core: Schedule EH on WLUN resume failure
+
+On WLUN resume failed, core driver leaves wlun dev in error runtime
+PM state without taking further action. To ensure the driver can recover
+from such errors, this patch schedules the error handler to perform
+a full reset when error occurs during WLUN resume.
+
+Link: https://lore.kernel.org/r/20260123045504.3507948-1-powenkao@google.com
+Reviewed-by: Peter Wang <peter.wang@mediatek.com>
+Signed-off-by: Brian Kao <powenkao@google.com>
+---
+ drivers/ufs/core/ufshcd.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 111111111111..222222222222 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -10525,6 +10525,15 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
+ 	hba->clk_gating.is_suspended = false;
+ 	ufshcd_release(hba);
+ 	hba->pm_op_in_progress = false;
++
++	if (ret) {
++		/* ufshcd_reset_and_restore() might set host to UFSHCD_STATE_ERROR */
++		scoped_guard(spinlock_irqsave, hba->host->host_lock)
++			hba->ufshcd_state = UFSHCD_STATE_RESET;
++
++		ufshcd_force_error_recovery(hba);
++	}
++
+ 	return ret;
+ }
+ 
+-- 
+2.52.0
