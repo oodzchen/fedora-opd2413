@@ -82,12 +82,10 @@ Fedora 的软件包原样安装、由 dnf 管理；设备适配只通过几个�
 
 ### ESP 容量
 
-ESP 512 MiB（FAT16）。现在一套 Armada 内核占 149 MB（未压缩内核 64 MB + 非 hostonly 的
-initramfs 84 MB），三套就满了。Fedora 侧：
+ESP 512 MiB（FAT16）。当前留在 7.2.15（未压缩内核 `Image` 约 64 MB + 设备上生成的 hostonly initramfs 约 63 MB），单套内核在 ESP 上约占 124–128 MB：
 
-- `installonly_limit=2`（`opd2413-device` 设置），只保留两个内核。
-- initramfs 用 hostonly（在设备上生成）：63 MB，每个内核在 ESP 上约 128 MB。
-- 内核升级到 Fedora 配置后启用 `EFI_ZBOOT` 压缩。
+- `installonly_limit=2`（`opd2413-device` 设置），通过 `dnf` 安装时自动保留两套内核；若手工用 `rpm -ivh` 保留最多三套（1 个当前 + 2 个回退），ESP 仍可留出约 140 MB 空闲。
+- 未来若在 M6 跟进 Fedora 7.3+ 内核配置，可启用 `EFI_ZBOOT` 进一步压缩内核体积。
 
 ## 3. 存储布局
 
@@ -116,40 +114,32 @@ Fedora 是在运行中的 Armada 里装进新子卷的（没有重新 mkfs），
 |---|---|---|
 | `kernel-opd2413` | `/usr/lib/modules/<kver>/{vmlinuz,dtb/,kernel/…}`，布局与 Fedora 内核包一致，由 `kernel-install` 部署 | 硬件 |
 | `opd2413-firmware` | `/usr/lib/firmware/` 下的原厂固件，附逐文件 SHA-256 清单。从用户自己的 OTA 提取，**不分发** | 硬件 |
-| `opd2413-device` | udev 规则、`ufs-guard`、dracut 配置（早期固件列表）、`kernel-install` 插件、`/etc/kernel/cmdline` 默认值、Wi-Fi MAC 和蓝牙地址服务 | 设备 + 集成 |
-| `opd2413-audio` | UCM 配置和 AudioReach 拓扑 | 设备 |
+| `opd2413-device` | udev 规则（含 `ufs-guard`、UFS `mq-deadline`、Pogo 键盘 hwdb）、dracut 配置（早期固件列表）、`kernel-install` 插件、`boot-select`、合盖输入抑制/延迟休眠、pstore 留存与内存/KWin/zram 调优 | 设备 + 集成 |
+| `opd2413-audio` | UCM 配置、AudioReach 拓扑与蓝牙耳机断开防意外外放 WirePlumber 策略 | 设备 |
 | `opd2413-sensors` | hexagonrpc、libssc、带补丁的 iio-sensor-proxy、传感器配置 | 设备 |
-| `opd2413-libcamera` | 定制 `libcamera` / `python3-libcamera`（含 Adreno 830 GPU ISP 着色器/调校与 simple 管线 ZSL 双流适配） | 设备 / 媒体 |
+| `opd2413-libcamera` | 下游覆写 `libcamera` / `python3-libcamera`（含 Adreno 830 GPU ISP 着色器/调校、simple 管线 ZSL 双流与跨进程链路清理修复） | 设备 / 媒体 |
 | `opd2413-camera` | 原生 `PySide6` 双流 ZSL 多帧 RAW10 HDR+ 相机 GUI（`opd-camera`）与命令行工具（`opd-camera-cli`） | 桌面应用 |
 | `opd2413-face` | 锁屏/PAM/polkit 人脸认证守护进程与 Qt 录入向导 | 设备 / 安全 |
-| `opd2413-polkit-kde` | 带“开始人脸识别”显式确认按钮的 `polkit-kde` 下游补丁包 | 桌面 / 安全 |
-| `opd2413-netshare` | 跨设备 BLE + 5 GHz P2P 自动网络共享服务与托盘界面 | 设备 / 网络 |
+| `opd2413-polkit-kde` | 下游覆写 `polkit-kde`（在授权弹窗增加显式“开始人脸识别”按钮） | 桌面 / 安全 |
+| `opd2413-kscreenlocker` | 下游覆写 `kscreenlocker`（修复快速重锁复用旧 `QProcess` 导致 `kill(0, SIGUSR1)` 误杀 `kwin_wayland`） | 桌面 / 安全 |
+| `opd2413-libinput` | 下游覆写 `libinput`（Pogo 触控板 ColorOS 16 加速曲线、轻击容差、串口平滑与 slot 0 起步双指防误抑制） | 设备 / 输入 |
+| `opd2413-netshare` | 跨设备 BLE + 5 GHz P2P 自动网络共享服务、蓝牙音频角色隔离与托盘界面（配套 Android APK 见 `netshare/android/`） | 设备 / 网络 |
 | `opd2413-gaming` | 游戏性能基座：sysctl、udev（16 ms GPU polling/`/dev/ntsync`）、`teo` tmpfiles、PipeWire 防爆音底限、`opd-game` 与无风扇 `opd-power` | 设备 / 性能 |
 | `opd2413-stylus` | 手写笔集成：`libinput` 设备组防误触、`CPS8601` 吸附/电量/蓝牙自动配对守护进程、BLE HID `KEY_F21` 侧键拦截自定义（`/dev/uinput`）、`OPD Pen` Qt6 实时感应监控界面及 KDE 原生 `StatusNotifierItem` 硬件托盘 | 设备 / 桌面 |
-| `opd2413-desktop` | KDE 默认值：缩放、电源键与合盖行为、屏幕键盘 | 桌面策略 |
-| `opd2413-mesa`（仅在需要时） | 带补丁的 Mesa。先验证 Fedora 45 自带的 26.2.6 能否驱动 Adreno 830 | 设备 |
+| `opd2413-desktop`（规划中，未独立成包） | KDE 默认值（缩放、电源键与合盖行为、屏幕键盘）；目前部分由 `opd2413-device` 与每用户配置承载（见 `TECH-DEBT.md` `#44`） | 桌面策略 |
 
-需要编测的 `aarch64` 用户态包（`opd2413-libcamera`、`opd2413-sensors`、`opd2413-face`、`opd2413-camera`）默认通过 SSH 在平板 Fedora 上原生编译打包（并保留 `--local` 宿主机固化容器回退）；详细流程见 [BUILD.md](BUILD.md)。
+> 注：Fedora 45 自带的原生 Mesa（26.2.6+）已直接支持 Adreno 830 硬件渲染，无需单独维护 `opd2413-mesa`。
 
-内核版本号用 `7.2.6-<N>.opd2413`，每次构建 `N` 加一、不复用（模块 BTF 与内核必须同次构建，旧模块配新内核会加载失败）。
+需要编测的 `aarch64` 用户态包（`opd2413-libcamera`、`opd2413-sensors`、`opd2413-face`、`opd2413-camera`、`opd2413-polkit-kde`、`opd2413-kscreenlocker`、`opd2413-libinput`）默认通过 SSH 在平板 Fedora 上原生编译打包（并保留 `--local` 宿主机固化容器回退）；详细流程见 [BUILD.md](BUILD.md)。
+
+现役内核版本号用 `7.2.15-<N>.opd2413`（M1 阶段曾用 `7.2.6-<N>.opd2413`），每次构建 `N` 加一、不复用（模块 BTF 与内核必须同次构建，旧模块配新内核会加载失败）。
 一个版本号不能是另一个的前缀：kernel-install 卸载内核时会删除所有 `fedora-<kver>*.conf`。
 
 ## 5. 内核路线
 
-**第一步（M1）**：原样使用 Armada 分支已真机验证的内核
-（7.2.6 + 补丁序列 + `sm8750-oneplus-pad2pro.dts`，构建产物 `kern2`），只重新打成 RPM。
-这一步唯一的变量是发行版用户态。
-
-**第二步（M3）**：以 Fedora 45 当时的内核（dist-git 的 `kernel.spec` 和配置）为基线。
-2026-11-10 核对 Fedora 45 updates 仓库，内核已经是 **7.3.3**（立项时按主机上未更新的 7.2.15 估计，有误）。
-所以 Armada（7.2.6）和 erhai（7.2.14）的补丁都要前移一个大版本，其中一部分可能已被 7.3 收录，
-合入前先逐个核对上游状态。合入内容：
-
-- Armada 序列中 SM8750 通用部分和 OPD2413 专用的 `1400`–`1409`；
-  其他掌机（SM8250 / SM8550 / SM8650 / SM7750）的补丁不带。
-- erhai v0.6（7.2.14）里 Armada 没有的功能：s2idle 休眠、9 V PD 与 SC8547A 电荷泵充电、
-  SC820CS / SC1300CS 摄像头与 SM8750 camss、iris 与 GMU 修复、霍尔合盖。
-- 两边重叠的部分（面板、触控、Pogo 键盘、音频）逐项对比后选一个来源，不混用。
+- **M1（已完成）**：原样沿用 Armada 分支已真机验证的 7.2.6 内核，仅补充显示/SELinux/netfilter 配置并重新打成 RPM，验证 Fedora 45 用户态与桌面硬件渲染。
+- **M3 / M4（现役主力，2026-11-11 调整确认）**：留在 Linux **7.2.15** 基线（与 `erhai` / `yzddmr6/linux-sm8750` 基础对齐），在 Armada 补丁序列与板级 DTS 之上，按功能逐项严格合入休眠（`s2idle`）、充电（9 V PD / PPS）、蓝牙、摄像头、传感器、麦克风、Pogo 键盘/触控板、显示与夜览、Type-C 扩展坞（USB 3.2 + DP/HDMI + PD）、游戏调优与手写笔（`CPS8601` + `NT36536`）等改动，每项单独上机验收。目前稳定在 `7.2.15-55.opd2413`，详见 [kernel/README.md](../kernel/README.md) 与 [kernel/opd2413-7.2/README.md](../kernel/opd2413-7.2/README.md)。
+- **M6（暂停）**：曾尝试切到 Fedora 45 的 7.3.3 内核基线（[M3-KERNEL.md](M3-KERNEL.md)），因 7.3 上 GPU/GMU、Wi-Fi 与音频引入新回归且上游尚未迁移至 7.3，已暂缓跟进，待上游及 `yzddmr6/linux-sm8750` 推进至新大版本后再评估。
 
 补丁来源和修改说明记在 `kernel/PATCHES.md`。
 
@@ -162,8 +152,9 @@ ColorOS 的内核模块（6.6 GKI）和 HAL（bionic）不能在 Fedora 上加�
 | 远端处理器固件 | ADSP、ADSP DTB、SoCCP（CDSP 待评估） | OTA 的 `modem` 分区 |
 | GPU / 视频 | `gen80000_zap.mbn`（OnePlus 签名）、`vpu35_4v.mbn` | OTA 的 `vendor` |
 | 触控 | `nt36536-xn242.bin` | OTA 的 `dtbo` 内嵌数据 |
-| 功放 | `aw882xx_acf.bin` | OTA 的 `odm` |
-| Wi-Fi / 蓝牙 | regdb、板级数据、`gng*` | OTA 的 `odm` / `vendor` / `bluetooth` |
+| 功放 | `aw88261_acf.bin` | OTA 的 `odm` |
+| 手写笔无线充电 | `cps8601_firmware.bin`（`0x011e`） | OTA 的 `odm`（`/odm/firmware/wireless_pen/24926/`） |
+| Wi-Fi / 蓝牙 | regdb、板级数据、`gng*` | OTA 的 `odm` / `vendor` / `bluetooth`（当前 9 个 WCN7860 文件暂用 ROCKNIX/Armada 来源） |
 | 传感器配置 | SSC json 与 registry | OTA 的 `vendor` / `odm`，registry 来自本机 `persist` |
 | 本机身份与校准 | Wi-Fi MAC、蓝牙地址、扬声器校准 | 只能来自本机 |
 | 参考答案 | 运行时设备树、寄存器时序、上电顺序 | 本机只读采集 |
@@ -177,7 +168,7 @@ NFC。详见 [HARDWARE.md](HARDWARE.md)。
 
 ## 7. initramfs
 
-- 用 dracut，在设备上生成。M1 用非 hostonly 模式（首次生成在安装用的 chroot 里，主机探测不可靠）。
+- 用 dracut，在设备上以 hostonly 模式生成（约 63 MB；仅首次在 chroot 里离线安装时使用非 hostonly 模式，避免误探测宿主环境）。
 - dracut 模块 `90opd2413` 负责把下面的固件装进去，清单取自 `opd2413-firmware` 自带的哈希清单。
 - 这几样固件驱动探测时就要用，但不能通过 `MODULE_FIRMWARE` 自动发现，必须显式装进 initramfs：
   触控固件、GPU zap 与 SQE / GMU / AQE、ADSP 与 SoCCP、功放 ACF、音频拓扑。
@@ -186,12 +177,12 @@ NFC。详见 [HARDWARE.md](HARDWARE.md)。
 
 ## 8. 更新与回滚
 
-- 用户态：`dnf upgrade`，和普通 Fedora 一样。
-- 内核：装新的 `kernel-opd2413` → `kernel-install` 写新条目 → 旧内核保留为上一项（只留两个）。
+- 用户态：`dnf upgrade`，和普通 Fedora 一样（注意 `libcamera*`、`libinput*`、`kscreenlocker*`、`polkit-kde` 四个下游修补包在 Fedora 上游发新版时可能被覆盖，升级前需核对）。
+- 内核：先通过 `boot-select default` 锁定稳定内核，再装新的 `kernel-opd2413` → `kernel-install` 写新条目 → `boot-select next` / `tablet-reboot.py --entry` 一次性测试。
   启动失败时在 kShimC 里选 "Fedora boot menu"，从 systemd-boot 菜单选旧内核。步骤和注意事项见 [KERNEL-UPDATE.md](KERNEL-UPDATE.md)。
 - 根文件系统：btrfs 子卷，重大升级前可以手动快照。
-- 救援：kShimC 的 USB 入口；最坏情况回 Android 后用 adb 处理 ESP。
-- ColorOS OTA 会覆盖 `boot`：需要重新把 kShimC 镜像写回活动槽（流程待在 M5 整理）。
+- 救援：kShimC 选 "Fedora boot menu" 回退到旧内核，或进 ColorOS 后用 adb / fastboot 处理 ESP 与 `boot_b`。
+- ColorOS OTA 会覆盖 `boot_b`：需要基于新 OTA 的 `boot_b` 重新把 kShimC + U-Boot 写回活动槽（流程待在 M5 整理）。
 
 ## 9. 仓库结构
 

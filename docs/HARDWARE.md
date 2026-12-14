@@ -16,8 +16,8 @@ Fedora 下的状态统一记在 [STATUS.md](STATUS.md)，这里只记器件和�
 | 显示 | 双 DSI + DSC，3392×2400，NT36536 面板 | 真机通过；开机灰闪未解决 | 可用，120 Hz | Armada（含 `1404`–`1409` 启动交接修复） |
 | 背光 | 2× KTZ8868（I2C 0x11） | 真机通过 | 部分 | Armada |
 | 触控 | NT36536，SPI | 真机通过，需固件 `nt36536-xn242.bin` | 可用 | Armada |
-| GPU | Adreno 830 | 真机通过（Mesa 26.2.5 带补丁，freedreno + turnip） | 部分 | 先试 Fedora 的 Mesa 26.2.6 |
-| 键盘套 | Pogo 键盘 + 触控板，UART；脱离后可走蓝牙 | 键盘和触控板真机通过 | 键盘可用，手势待测 | Armada 驱动；休眠重连、顶排键、合盖参考 erhai |
+| GPU | Adreno 830 | 真机通过（Mesa 26.2.5 带补丁，freedreno + turnip） | 部分 | Fedora 原生 Mesa（26.2.6+，无需下游补丁）+ `2418`–`2424`/`2456`/`2463` 内核修复 |
+| 键盘套 | Pogo 键盘 + 触控板，UART；脱离后可走蓝牙 | 键盘和触控板真机通过 | 键盘可用，手势待测 | Armada 驱动 + `2403`/`2408`/`2409`/`2436` + 下游 `libinput` 调校 |
 | 合盖 | 霍尔 BU52053 | 未做 | 可用 | erhai |
 | 电源键、音量键 | PMIC PON、GPIO | 未验收 | 可用 | Armada DTS + erhai 策略 |
 | 手写笔 | NT36536 笔输入（16384 级压感/±60° 倾角/灵敏度/硬件防误触）、CPS8601 磁吸无线充电（I2C 0x41、`hboost`、`cps8601_firmware.bin`）、OPN2405 1 s BLE 自动配对与 GATT 电量、BLE HID `KEY_F21` 侧键自定义、`OPD Pen` 实时监控与 KDE 原生托盘 | 真机通过（OPN2405） | CPS8601 + NT36536 默认扫描 + BLE HID | `yzddmr6/linux-sm8750` + `onepluspad-2pro-mainline` + `opd2413-stylus` |
@@ -26,11 +26,11 @@ Fedora 下的状态统一记在 [STATUS.md](STATUS.md)，这里只记器件和�
 
 | 功能 | 器件 | Armada 结论 | erhai 结论 | 来源选择 |
 |---|---|---|---|---|
-| Wi-Fi | WCN7860，PCIe，ath12k | 真机通过 | 可用；5 GHz 仅被动扫描 | Armada 补丁 + erhai 的板级数据和 regdb |
-| 蓝牙 | WCN7860，UART | 未验收 | 控制器和扫描通过 | erhai 的地址服务 |
-| USB 2 | eUSB2 | 真机通过 | 部分 | Armada |
-| USB 3 | QMP PHY + WCD939x USBSS | 只有一个插入方向 | 部分 | 待修：UCSI 方向传给 PHY |
-| DP 外接 | USB-C Alt Mode | 未验收 | 出图已确认 | erhai |
+| Wi-Fi | WCN7860，PCIe，ath12k | 真机通过 | 可用；5 GHz 仅被动扫描 | Armada 补丁 + ROCKNIX/Armada 固件 + `m3-wifi-reg.config` + `2466`（唤醒恢复国家码） |
+| 蓝牙 | WCN7860，UART | 未验收 | 控制器和扫描通过 | Armada `0501` 地址生成 + `2001`（erhai `hci_qca`）+ `m3-1-bluetooth.config` |
+| USB 2 | eUSB2 | 真机通过 | 部分 | Armada + `2429`/`2438`（4-lane DP 下保持 USB 2.0） |
+| USB 3 | QMP PHY + WCD939x USBSS | 只有一个插入方向 | 部分 | `2439`（`orientation-gpios` 双向 10 Gbps）+ `2442`–`2454`（erhai QMP/UCSI 扩展坞修复） |
+| DP 外接 | USB-C Alt Mode | 未验收 | 出图已确认 | `2440`–`2441` + `2443`–`2454`（4K@60 Hz + PD 供电；双屏长熄屏见 `TECH-DEBT.md` `#47`） |
 
 ## 音视频与传感器
 

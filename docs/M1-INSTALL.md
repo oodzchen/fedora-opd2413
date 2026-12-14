@@ -1,10 +1,10 @@
-# M1：把 Fedora 45 KDE 装到机内并首次启动
+# M1：把 Fedora 45 KDE 装到机内并首次启动（历史归档）
+
+> **文档定位（历史记录）**：本文记录 2026-11-10 至 2026-11-11 期间，在已有 ArmadaOS 双启动环境下以 `7.2.6` 内核和最早 4 个核心包原地安装 Fedora 45 KDE 并取代 ArmadaOS 的完整操作步骤。
+> 当前项目已演进至 `7.2.15-55.opd2413` 与 14 个配套 RPM 包，最新构建方法、内核管理与设备状态请直接查看 [BUILD.md](BUILD.md)、[../kernel/README.md](../kernel/README.md)、[KERNEL-UPDATE.md](KERNEL-UPDATE.md) 与 [STATUS.md](STATUS.md)。
 
 M1.5–M1.8 的操作手册：每步的前提、命令、写入范围、判据和退路。
-进度以 [STATUS.md](STATUS.md) 为准；每步做完把结果和证据位置记到 [WORKLOG.md](WORKLOG.md)。
-
-**状态（2026-11-11）**：1.5a–1.8 全部完成，Fedora 已取代 Armada。本文保留为当时的操作记录和以后重装的参考；
-实际执行中的偏差（镜像、rescue 插件、hostonly）都已改进脚本，结果记在 [WORKLOG.md](WORKLOG.md)。
+进度以 [STATUS.md](STATUS.md) 为准；实际执行结果和证据位置记在 [WORKLOG.md](WORKLOG.md)。
 
 ## 约定
 
@@ -47,13 +47,11 @@ Fedora 45 环境组核对（主机上的 aarch64 容器，只解析不安装）�
 主机上：
 
 ```sh
-cd ~/github/fedora-opd2413
+cd <仓库路径>
 tools/collect-rpms.sh                      # 确认 out/rpms 是最新的一套
 private/ssh.sh 'mkdir -p /var/tmp/opd2413/rpms'
-scp -i ~/.ssh/opd2413_ed25519 -o UserKnownHostsFile=~/oneplus-pad2pro-work/known_hosts-internal \
-    out/rpms/* root@<平板>:/var/tmp/opd2413/rpms/
-scp -i ~/.ssh/opd2413_ed25519 -o UserKnownHostsFile=~/oneplus-pad2pro-work/known_hosts-internal \
-    tools/install-rootfs.sh tools/install-kernel.sh root@<平板>:/var/tmp/opd2413/
+private/scp.sh out/rpms/* /var/tmp/opd2413/rpms/
+private/scp.sh tools/install-rootfs.sh tools/install-kernel.sh /var/tmp/opd2413/
 private/ssh.sh 'cd /var/tmp/opd2413/rpms && sha256sum --check SHA256SUMS'
 ```
 
