@@ -1280,7 +1280,7 @@ class NetShareDaemon:
         if thr is not None and thr.is_alive() and thr is not threading.current_thread():
             thr.join(timeout=1.5)
 
-    def _close_ctrl_socket(self, send_stop: bool) -> None:
+    def _close_ctrl_socket(self, send_stop: bool, stop_reason: str = "") -> None:
         with self.lock:
             sock = getattr(self, "ctrl_sock", None)
             self.ctrl_sock = None
@@ -1288,7 +1288,10 @@ class NetShareDaemon:
         if sock is not None:
             if send_stop:
                 try:
-                    sock.sendall(b'{"cmd":"stop"}\n')
+                    payload: dict[str, Any] = {"cmd": "stop"}
+                    if stop_reason:
+                        payload["reason"] = stop_reason
+                    sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
                     time.sleep(0.15)
                 except OSError:
                     pass
@@ -1507,7 +1510,7 @@ class NetShareDaemon:
         self._teardown_session(send_stop=False, keep_bt_on=keep_bt)
         GLib.timeout_add(1000, self._evaluate_state_cb)
 
-    def _close_rfcomm(self, send_stop: bool) -> None:
+    def _close_rfcomm(self, send_stop: bool, stop_reason: str = "") -> None:
         with self.lock:
             sock = self.rfcomm_sock
             self.rfcomm_sock = None
@@ -1516,7 +1519,10 @@ class NetShareDaemon:
         if sock is not None:
             if send_stop:
                 try:
-                    sock.sendall(b'{"cmd":"stop"}\n')
+                    payload: dict[str, Any] = {"cmd": "stop"}
+                    if stop_reason:
+                        payload["reason"] = stop_reason
+                    sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
                     time.sleep(0.15)
                 except OSError:
                     pass
@@ -1544,14 +1550,19 @@ class NetShareDaemon:
         except OSError as exc:
             return False, str(exc)
 
-    def _teardown_session(self, send_stop: bool = True, keep_bt_on: bool = False) -> None:
+    def _teardown_session(
+        self,
+        send_stop: bool = True,
+        keep_bt_on: bool = False,
+        stop_reason: str = "",
+    ) -> None:
         self._unregister_adv()
         if not keep_bt_on:
             self._unregister_profile()
         with self.lock:
             had_ctrl = getattr(self, "ctrl_sock", None) is not None
-        self._close_ctrl_socket(send_stop=send_stop)
-        self._close_rfcomm(send_stop=(send_stop and not had_ctrl))
+        self._close_ctrl_socket(send_stop=send_stop, stop_reason=stop_reason)
+        self._close_rfcomm(send_stop=(send_stop and not had_ctrl), stop_reason=stop_reason)
         self._stop_ctrl_server()
         self._stop_ap_and_routes()
         if not keep_bt_on:
@@ -1722,7 +1733,8 @@ class NetShareDaemon:
                                 sta_freq = int(msg.get("sta_freq") or 0)
                             except (TypeError, ValueError):
                                 sta_freq = 0
-                            self._submit_worker(self._handle_peer_p2p_failed, sock, mac, failed_freq, sta_freq)
+                            reason = " ".join(str(msg.get("reason") or "").split())[:160]
+                            self._submit_worker(self._handle_peer_p2p_failed, sock, mac, failed_freq, sta_freq, reason)
                             continue
                         if evt == "upstream_update" or (
                             msg.get("ip") and str(msg["ip"]).startswith("192.168.49.")
@@ -1753,7 +1765,56 @@ class NetShareDaemon:
                 self.last_error = str(exc)
         GLib.idle_add(self._on_peer_disconnect_cb, sock, "rfcomm disconnected")
 
-    def _handle_peer_p2p_failed(self, sock: socket.socket, mac: str, failed_freq: int, sta_freq: int) -> None:
+    def _log_ap_exhausted_diagnostics(self) -> None:
+        """Emit compact wireless/regdom/kernel diagnostics before tearing down an exhausted AP."""
+        try:
+            p2p_res = run_cmd(["iw", "dev", AP_IFACE, "info"], timeout=2.0)
+            p2p_bits = [
+                ln.strip()
+                for ln in p2p_res.stdout.splitlines()
+                if ln.strip().startswith(("type ", "channel ", "txpower "))
+            ]
+            sta_res = run_cmd(["iw", "dev", AP_IFACE, "station", "dump"], timeout=2.0)
+            sta_count = sum(1 for ln in sta_res.stdout.splitlines() if ln.startswith("Station "))
+            wlp_res = run_cmd(["iw", "dev", "wlp1s0", "info"], timeout=2.0)
+            wlp_bits = [
+                ln.strip()
+                for ln in wlp_res.stdout.splitlines()
+                if ln.strip().startswith(("type ", "channel ", "txpower "))
+            ]
+            reg_res = run_cmd(["iw", "reg", "get"], timeout=2.0)
+            reg_bits = [
+                ln.strip()
+                for ln in reg_res.stdout.splitlines()
+                if ln.startswith(("global", "phy#")) or ln.strip().startswith("country ")
+            ]
+            log(
+                "AP exhausted diag: "
+                f"p2p0=[{'; '.join(p2p_bits) or 'none'}; sta={sta_count}] "
+                f"wlp1s0=[{'; '.join(wlp_bits) or 'none'}] "
+                f"reg=[{' / '.join(reg_bits) or 'unknown'}]"
+            )
+            dm_res = run_cmd(["dmesg", "-T"], timeout=2.0)
+            if dm_res.returncode == 0 and dm_res.stdout:
+                rel = [
+                    ln.strip()
+                    for ln in dm_res.stdout.splitlines()
+                    if any(k in ln for k in ("ath12k", "cfg80211", "mac80211", "PM: suspend"))
+                    and "dp_tx: failed to find the peer" not in ln
+                ]
+                if rel:
+                    log("AP exhausted kernel tail: " + " | ".join(rel[-6:]))
+        except Exception as exc:
+            log(f"AP exhausted diag collection failed: {exc}")
+
+    def _handle_peer_p2p_failed(
+        self,
+        sock: socket.socket,
+        mac: str,
+        failed_freq: int,
+        sta_freq: int,
+        reason: str = "",
+    ) -> None:
         now = time.monotonic()
         with self.lock:
             if self.shutting_down or self.rfcomm_sock is not sock or self.state == "idle":
@@ -1769,6 +1830,7 @@ class NetShareDaemon:
             failed_copy = dict(self.failed_freqs)
             keep_bt = self.mode != "off"
 
+        reason_suffix = f", reason={reason}" if reason else ""
         wlp_freq = get_wlp1s0_freq()
         allowed_5g = get_ap_allowed_5g_freqs()
         candidates = pick_ap_candidates(
@@ -1789,14 +1851,21 @@ class NetShareDaemon:
                     None,
                 )
                 if next_freq is None:
-                    log(f"All AP candidate channels exhausted (last={eff_failed} MHz, sta_freq={sta_freq}); resetting session")
+                    log(
+                        f"All AP candidate channels exhausted (last={eff_failed} MHz, sta_freq={sta_freq}"
+                        f"{reason_suffix}); resetting session"
+                    )
+                    self._log_ap_exhausted_diagnostics()
                     with self.lock:
                         self.failed_freqs.clear()
-                    self._teardown_session(send_stop=True, keep_bt_on=keep_bt)
+                    self._teardown_session(send_stop=True, keep_bt_on=keep_bt, stop_reason="retry_reset")
                     GLib.timeout_add_seconds(2, self._evaluate_state_cb)
                     return
 
-                log(f"Phone P2P failed on {eff_failed} MHz (sta_freq={sta_freq}); switching session AP to {next_freq} MHz")
+                log(
+                    f"Phone P2P failed on {eff_failed} MHz (sta_freq={sta_freq}{reason_suffix}); "
+                    f"switching session AP to {next_freq} MHz"
+                )
                 self._stop_ap_and_routes()
                 try:
                     self._start_ap(freq_override=next_freq)

@@ -1820,6 +1820,13 @@ public class NetShareService extends Service {
                             failEvt.put("event", "p2p_failed");
                             failEvt.put("freq", freq);
                             failEvt.put("sta_freq", staFreq);
+                            String reason = res.output == null ? "" : res.output.replaceAll("\\s+", " ").trim();
+                            if (reason.length() > 160) {
+                                reason = reason.substring(0, 160);
+                            }
+                            if (!reason.isEmpty()) {
+                                failEvt.put("reason", reason);
+                            }
                             writeJsonLine(writer, failEvt);
                             mainHandler.postDelayed(waitFallbackTimeout, 18_000L);
                             continue;
@@ -1900,8 +1907,13 @@ public class NetShareService extends Service {
                             obj.optString("first_name", "")
                     );
                 } else if ("stop".equals(cmd)) {
-                    cleanStop = true;
-                    log("收到平板停止指令，正在释放 P2P 共享");
+                    String stopReason = obj.optString("reason", "");
+                    if ("retry_reset".equals(stopReason)) {
+                        log("收到平板信道耗尽重置指令，保留失败计数准备重试");
+                    } else {
+                        cleanStop = true;
+                        log("收到平板停止指令，正在释放 P2P 共享");
+                    }
                     break;
                 }
             }

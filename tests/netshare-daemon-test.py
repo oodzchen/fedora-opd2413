@@ -647,6 +647,108 @@ class NetShareDaemonTests(unittest.TestCase):
         d._teardown_session.assert_called_once_with(send_stop=False, keep_bt_on=True)
         timeout_add.assert_called_once()
 
+    def test_close_rfcomm_stop_reason_payload(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.ctrl_upgraded = False
+        d.peer_mac = "AA:BB:CC:DD:EE:FF"
+
+        s_srv, s_cli = socket.socketpair()
+        try:
+            d.rfcomm_sock = s_srv
+            with mock.patch.object(mod.time, "sleep"):
+                d._close_rfcomm(send_stop=True, stop_reason="retry_reset")
+            self.assertEqual(s_cli.recv(256), b'{"cmd":"stop","reason":"retry_reset"}\n')
+        finally:
+            s_cli.close()
+
+        s_srv2, s_cli2 = socket.socketpair()
+        try:
+            d.rfcomm_sock = s_srv2
+            with mock.patch.object(mod.time, "sleep"):
+                d._close_rfcomm(send_stop=True)
+            self.assertEqual(s_cli2.recv(256), b'{"cmd":"stop"}\n')
+        finally:
+            s_cli2.close()
+
+    def test_p2p_failed_exhausted_logs_reason_diag_and_retry_reset(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+        d.lock = threading.RLock()
+        d.shutting_down = False
+        d.mode = "auto"
+        d.state = "advertising"
+        d.freq = 2462
+        d.requested_freq = 2462
+        d.last_wlp_5g_freq = None
+        d.failed_freqs = {}
+        sock = mock.Mock()
+        d.rfcomm_sock = sock
+        d._teardown_session = mock.Mock()
+        d._log_ap_exhausted_diagnostics = mock.Mock()
+
+        logged: list[str] = []
+        with mock.patch.object(mod, "get_wlp1s0_freq", return_value=None), mock.patch.object(
+            mod, "get_ap_allowed_5g_freqs", return_value=set()
+        ), mock.patch.object(mod, "log", side_effect=logged.append), mock.patch.object(
+            mod.GLib, "timeout_add_seconds"
+        ) as timeout_add:
+            d._handle_peer_p2p_failed(
+                sock,
+                "AA:BB:CC:DD:EE:FF",
+                2462,
+                0,
+                reason="ERR: timed out waiting for 192.168.49.x",
+            )
+
+        self.assertTrue(any("reason=ERR: timed out waiting for 192.168.49.x" in line for line in logged))
+        d._log_ap_exhausted_diagnostics.assert_called_once()
+        d._teardown_session.assert_called_once_with(send_stop=True, keep_bt_on=True, stop_reason="retry_reset")
+        timeout_add.assert_called_once()
+
+    def test_log_ap_exhausted_diagnostics_formats_compact_snapshot(self) -> None:
+        d = object.__new__(mod.NetShareDaemon)
+
+        def fake_run(cmd, check=False, timeout=10.0):
+            if cmd == ["iw", "dev", "p2p0", "info"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="Interface p2p0\n\ttype AP\n\tchannel 11 (2462 MHz), width: 20 MHz\n\ttxpower 20.00 dBm\n",
+                    stderr="",
+                )
+            if cmd == ["iw", "dev", "p2p0", "station", "dump"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd == ["iw", "dev", "wlp1s0", "info"]:
+                return mock.Mock(returncode=0, stdout="Interface wlp1s0\n\ttype managed\n", stderr="")
+            if cmd == ["iw", "reg", "get"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="global\ncountry CN: DFS-FCC\nphy#0 (self-managed)\ncountry CN: DFS-FCC\n",
+                    stderr="",
+                )
+            if cmd == ["dmesg", "-T"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout=(
+                        "[Mon Dec 14 09:19:08 2026] PM: suspend exit\n"
+                        "[Mon Dec 14 09:19:08 2026] ath12k_wifi7_pci 0000:01:00.0: dp_tx: failed to find the peer with peer_id 5\n"
+                        "[Mon Dec 14 09:19:08 2026] ath12k_wifi7_pci 0000:01:00.0: chip_id 0x2\n"
+                    ),
+                    stderr="",
+                )
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        logged: list[str] = []
+        with mock.patch.object(mod, "run_cmd", side_effect=fake_run), mock.patch.object(
+            mod, "log", side_effect=logged.append
+        ):
+            d._log_ap_exhausted_diagnostics()
+
+        self.assertEqual(len(logged), 2)
+        self.assertIn("sta=0", logged[0])
+        self.assertIn("country CN: DFS-FCC", logged[0])
+        self.assertIn("chip_id 0x2", logged[1])
+        self.assertNotIn("dp_tx: failed to find the peer", logged[1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
