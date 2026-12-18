@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Sync Steam's System.Bluetooth.Enabled flag with the host's live Bluetooth state.
+
+Prevents Steam GamepadUI (-steamos3) from powering off hci0 on entering Game Mode
+when Bluetooth is already enabled on the tablet.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import sys
+import tempfile
+from dataclasses import dataclass
+
+
+@dataclass
+class Token:
+    kind: str  # "str", "{", "}"
+    value: str
+    start: int
+    end: int
+
+
+@dataclass
+class BlockNode:
+    entries: list[tuple[Token, Token | "BlockNode"]]
+    open_brace: int
+    close_brace: int
+
+
+def is_bt_powered() -> bool:
+    """Return True when at least one Bluetooth adapter is powered or unblocked."""
+    override = os.environ.get("OPD_BT_POWERED_OVERRIDE")
+    if override is not None:
+        val = override.strip().lower()
+        return val in ("1", "true", "yes", "on")
+
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        res = bus.call_sync(
+            "org.bluez",
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        objects = res.unpack()[0]
+        adapters = [
+            ifaces["org.bluez.Adapter1"]
+            for ifaces in objects.values()
+            if "org.bluez.Adapter1" in ifaces
+        ]
+        if adapters:
+            return any(bool(adapter.get("Powered", False)) for adapter in adapters)
+    except Exception:
+        pass
+
+    for hci_dir in sorted(glob.glob("/sys/class/bluetooth/hci*")):
+        if ":" in os.path.basename(hci_dir):
+            continue
+        for rfkill_dir in sorted(glob.glob(os.path.join(hci_dir, "rfkill*"))):
+            try:
+                with open(os.path.join(rfkill_dir, "soft"), encoding="utf-8") as f:
+                    soft = f.read().strip()
+                with open(os.path.join(rfkill_dir, "hard"), encoding="utf-8") as f:
+                    hard = f.read().strip()
+                if soft == "0" and hard == "0":
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def tokenize_vdf(text: str) -> list[Token]:
+    """Tokenize Valve KeyValues text, preserving multi-line strings and escapes."""
+    tokens: list[Token] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "{":
+            tokens.append(Token("{", "{", i, i + 1))
+            i += 1
+            continue
+        if ch == "}":
+            tokens.append(Token("}", "}", i, i + 1))
+            i += 1
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            chars: list[str] = []
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt in ('"', "\\"):
+                        chars.append(nxt)
+                        i += 2
+                        continue
+                    chars.append(c)
+                    chars.append(nxt)
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                chars.append(c)
+                i += 1
+            if not closed:
+                raise ValueError(f"unterminated quoted string at offset {start}")
+            tokens.append(Token("str", "".join(chars), start, i))
+            continue
+
+        start = i
+        while i < n and not text[i].isspace() and text[i] not in '{}"':
+            if text[i] == "/" and i + 1 < n and text[i + 1] == "/":
+                break
+            i += 1
+        tokens.append(Token("str", text[start:i], start, i))
+    return tokens
+
+
+def _parse_block_body(tokens: list[Token], pos: int, top_level: bool) -> tuple[list[tuple[Token, Token | BlockNode]], int, int]:
+    entries: list[tuple[Token, Token | BlockNode]] = []
+    n = len(tokens)
+    while pos < n:
+        tok = tokens[pos]
+        if tok.kind == "}":
+            if top_level:
+                raise ValueError(f"unexpected closing brace at offset {tok.start}")
+            return entries, pos + 1, tok.start
+        if tok.kind != "str":
+            raise ValueError(f"expected key string at offset {tok.start}, got {tok.kind}")
+        key_tok = tok
+        pos += 1
+        if pos >= n:
+            raise ValueError(f"missing value for key {key_tok.value!r}")
+        val_tok = tokens[pos]
+        if val_tok.kind == "{":
+            pos += 1
+            sub_entries, pos, close_brace = _parse_block_body(tokens, pos, top_level=False)
+            entries.append((key_tok, BlockNode(sub_entries, val_tok.start, close_brace)))
+        elif val_tok.kind == "str":
+            pos += 1
+            entries.append((key_tok, val_tok))
+        else:
+            raise ValueError(f"unexpected token {val_tok.kind!r} after key {key_tok.value!r}")
+    if not top_level:
+        raise ValueError("unclosed block brace")
+    return entries, pos, -1
+
+
+def parse_vdf(text: str) -> list[tuple[Token, Token | BlockNode]]:
+    """Parse VDF text into top-level (key_token, value_or_block) pairs."""
+    tokens = tokenize_vdf(text)
+    entries, _, _ = _parse_block_body(tokens, 0, top_level=True)
+    return entries
+
+
+def _find_entry(
+    entries: list[tuple[Token, Token | BlockNode]], key_lower: str
+) -> tuple[Token, Token | BlockNode] | None:
+    for k_tok, val in entries:
+        if k_tok.value.lower() == key_lower:
+            return k_tok, val
+    return None
+
+
+def _insert_before_close(text: str, close_brace_pos: int, snippet: str) -> str:
+    line_start = text.rfind("\n", 0, close_brace_pos) + 1
+    if text[line_start:close_brace_pos].strip() == "":
+        insert_at = line_start
+        return text[:insert_at] + snippet + text[insert_at:]
+    nl = "\r\n" if "\r\n" in text else "\n"
+    return text[:close_brace_pos] + nl + snippet + text[close_brace_pos:]
+
+
+def sync_steam_bt_enabled(text: str) -> tuple[str, str]:
+    """Ensure InstallConfigStore.System.Bluetooth.Enabled is \"1\" without touching other keys."""
+    try:
+        top_entries = parse_vdf(text)
+    except ValueError:
+        return text, "malformed"
+
+    root_pair = _find_entry(top_entries, "installconfigstore")
+    if root_pair is None or not isinstance(root_pair[1], BlockNode):
+        return text, "malformed"
+    root_block = root_pair[1]
+
+    nl = "\r\n" if "\r\n" in text else "\n"
+
+    sys_pair = _find_entry(root_block.entries, "system")
+    if sys_pair is None:
+        snippet = (
+            f'\t"System"{nl}'
+            f"\t{{{nl}"
+            f'\t\t"Bluetooth"{nl}'
+            f"\t\t{{{nl}"
+            f'\t\t\t"Enabled"\t\t"1"{nl}'
+            f"\t\t}}{nl}"
+            f"\t}}{nl}"
+        )
+        return _insert_before_close(text, root_block.close_brace, snippet), "inserted-system"
+    if not isinstance(sys_pair[1], BlockNode):
+        return text, "malformed"
+    sys_block = sys_pair[1]
+
+    bt_pair = _find_entry(sys_block.entries, "bluetooth")
+    if bt_pair is None:
+        snippet = (
+            f'\t\t"Bluetooth"{nl}'
+            f"\t\t{{{nl}"
+            f'\t\t\t"Enabled"\t\t"1"{nl}'
+            f"\t\t}}{nl}"
+        )
+        return _insert_before_close(text, sys_block.close_brace, snippet), "inserted-bluetooth"
+    if not isinstance(bt_pair[1], BlockNode):
+        return text, "malformed"
+    bt_block = bt_pair[1]
+
+    enabled_pair = _find_entry(bt_block.entries, "enabled")
+    if enabled_pair is None:
+        snippet = f'\t\t\t"Enabled"\t\t"1"{nl}'
+        return _insert_before_close(text, bt_block.close_brace, snippet), "inserted-enabled"
+    if isinstance(enabled_pair[1], BlockNode):
+        return text, "malformed"
+
+    val_tok = enabled_pair[1]
+    if val_tok.value == "1":
+        return text, "unchanged"
+    new_text = text[: val_tok.start] + '"1"' + text[val_tok.end :]
+    return new_text, "updated"
+
+
+def main() -> int:
+    if not is_bt_powered():
+        print("opd-gamemode-bt-sync: bluetooth off; leaving Steam config unchanged")
+        return 0
+
+    cfg_path = os.environ.get("OPD_STEAM_CONFIG_VDF") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "Steam", "config", "config.vdf"
+    )
+    if not os.path.exists(cfg_path):
+        print(f"opd-gamemode-bt-sync: {cfg_path} not present; skipping")
+        return 0
+
+    st = os.stat(cfg_path)
+    with open(cfg_path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        original = f.read()
+
+    updated, status = sync_steam_bt_enabled(original)
+    if status == "unchanged":
+        print("opd-gamemode-bt-sync: System.Bluetooth.Enabled already 1 (unchanged)")
+        return 0
+    if status == "malformed":
+        print(f"opd-gamemode-bt-sync: skipping malformed VDF {cfg_path}", file=sys.stderr)
+        return 0
+
+    parent = os.path.dirname(os.path.abspath(cfg_path))
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            errors="surrogateescape",
+            newline="",
+            dir=parent,
+            prefix=".config.vdf.opd.",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(updated)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, st.st_mode & 0o7777)
+        os.replace(tmp_path, cfg_path)
+        tmp_path = ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    print(f"opd-gamemode-bt-sync: synced System.Bluetooth.Enabled=1 ({status})")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"opd-gamemode-bt-sync: warning: {exc}", file=sys.stderr)
+        raise SystemExit(0)

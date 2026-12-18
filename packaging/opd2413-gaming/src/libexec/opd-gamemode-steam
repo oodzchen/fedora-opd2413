@@ -30,6 +30,10 @@ while (( pending_signal == 0 )); do
         exit 0
     fi
 
+    if [[ -x /usr/libexec/opd2413/opd-gamemode-bt-sync ]]; then
+        /usr/libexec/opd2413/opd-gamemode-bt-sync || true
+    fi
+
     /usr/bin/steam -gamepadui -steamos3 -steampal -steamdeck "$@" &
     child_pid=$!
 

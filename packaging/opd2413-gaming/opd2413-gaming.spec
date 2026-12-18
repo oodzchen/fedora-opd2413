@@ -30,8 +30,11 @@ install -D -m 0755 %{srcdir}/bin/opd-game %{buildroot}%{_bindir}/opd-game
 install -D -m 0755 %{srcdir}/bin/opd-power %{buildroot}%{_bindir}/opd-power
 install -D -m 0755 %{srcdir}/bin/steam %{buildroot}%{_bindir}/steam
 install -D -m 0755 %{srcdir}/bin/steamos-session-select %{buildroot}%{_bindir}/steamos-session-select
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-bt-sync %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-bt-sync
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-session %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-session
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-steam %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-steam
+install -D -m 0644 %{srcdir}/bluetooth/opd2413-main.conf %{buildroot}%{_sysconfdir}/bluetooth/opd2413-main.conf
+install -D -m 0644 %{srcdir}/systemd-system/bluetooth.service.d/90-opd2413-bluetooth.conf %{buildroot}%{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
 install -D -m 0644 %{srcdir}/wayland-sessions/opd2413-gamemode.desktop %{buildroot}%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 install -D -m 0644 %{srcdir}/sysctl/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/limits/60-opd2413-gaming.conf %{buildroot}%{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf
@@ -74,6 +77,12 @@ for e in binfmt-dispatcher-x86 binfmt-dispatcher-x86_64 FEX-x86 FEX-x86_64; do
 done
 systemctl restart systemd-binfmt.service >/dev/null 2>&1 || :
 systemctl try-restart tuned.service tuned-ppd.service >/dev/null 2>&1 || :
+systemctl daemon-reload >/dev/null 2>&1 || :
+systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
+
+%postun
+systemctl daemon-reload >/dev/null 2>&1 || :
+systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 
 %files
 %{_bindir}/opd-game
@@ -81,8 +90,12 @@ systemctl try-restart tuned.service tuned-ppd.service >/dev/null 2>&1 || :
 %{_bindir}/steam
 %{_bindir}/steamos-session-select
 %dir %{_libexecdir}/opd2413
+%{_libexecdir}/opd2413/opd-gamemode-bt-sync
 %{_libexecdir}/opd2413/opd-gamemode-session
 %{_libexecdir}/opd2413/opd-gamemode-steam
+%config(noreplace) %{_sysconfdir}/bluetooth/opd2413-main.conf
+%dir %{_prefix}/lib/systemd/system/bluetooth.service.d
+%{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
 %{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 %{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
 %{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf

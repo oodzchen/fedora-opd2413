@@ -9,6 +9,7 @@ STEAM_BIN="${ROOT}/packaging/opd2413-gaming/src/bin/steam"
 SESSION_SELECT="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-session-select"
 GAMEMODE_SESSION="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-session"
 GAMEMODE_STEAM="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-steam"
+GAMEMODE_BT_SYNC="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-bt-sync"
 TURNIP_INST="${ROOT}/tools/gaming/install-turnip-arm.py"
 PROTON_INST="${ROOT}/tools/gaming/install-proton-arm.py"
 
@@ -17,7 +18,7 @@ bash -n "${STEAM_BIN}"
 bash -n "${SESSION_SELECT}"
 bash -n "${GAMEMODE_SESSION}"
 bash -n "${GAMEMODE_STEAM}"
-python3 -m py_compile "${OPD_POWER}" "${TURNIP_INST}" "${PROTON_INST}"
+python3 -m py_compile "${OPD_POWER}" "${GAMEMODE_BT_SYNC}" "${TURNIP_INST}" "${PROTON_INST}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -303,6 +304,134 @@ test -f "${GM_TMP}/exit.flag"
 rc=0
 "${SESSION_SELECT}" bogus 2>/dev/null || rc=$?
 test "${rc}" -eq 2
+
+# 4. BlueZ gamepad tuning config and opd-gamemode-bt-sync
+python3 - "${ROOT}/packaging/opd2413-gaming/src/bluetooth/opd2413-main.conf" <<'PYEOF'
+import configparser
+import sys
+
+cp = configparser.ConfigParser()
+cp.optionxform = str
+assert cp.read(sys.argv[1]), "failed to read opd2413-main.conf"
+assert cp.get("General", "ControllerMode") == "dual"
+assert cp.get("General", "FastConnectable") == "true"
+assert cp.get("General", "JustWorksRepairing") == "confirm"
+assert cp.get("General", "Privacy") == "off"
+assert cp.getint("LE", "ScanIntervalAutoConnect") == 60
+assert cp.getint("LE", "ScanWindowAutoConnect") == 30
+min_ci = cp.getint("LE", "MinConnectionInterval")
+max_ci = cp.getint("LE", "MaxConnectionInterval")
+lat = cp.getint("LE", "ConnectionLatency")
+sup_to = cp.getint("LE", "ConnectionSupervisionTimeout")
+assert (min_ci, max_ci, lat, sup_to) == (6, 9, 0, 200)
+assert sup_to * 10 > (1 + lat) * max_ci * 1.25 * 2
+assert cp.get("GATT", "Cache") == "always"
+assert cp.getint("GATT", "Channels") == 1
+assert cp.get("Policy", "AutoEnable") == "true"
+PYEOF
+
+BT_DROPIN="${ROOT}/packaging/opd2413-gaming/src/systemd-system/bluetooth.service.d/90-opd2413-bluetooth.conf"
+grep -qx 'ExecStart=' "${BT_DROPIN}"
+grep -qx 'ExecStart=/usr/libexec/bluetooth/bluetoothd -f /etc/bluetooth/opd2413-main.conf' "${BT_DROPIN}"
+grep -q '/usr/libexec/opd2413/opd-gamemode-bt-sync' "${GAMEMODE_STEAM}"
+
+BT_TMP="${TMP}/bt_sync"
+mkdir -p "${BT_TMP}"
+
+# Case 1: Enabled "0" with multi-line SDL_GamepadBind containing {} inside quotes
+cat > "${BT_TMP}/case1.vdf" <<'VDFEOF'
+// leading comment
+"InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"SDL_GamepadBind"		"050000005e040000130b000009050000,{test_braces},platform:Linux,
+05000000de280000fc11000001000000,Steam Controller,a:b0,"
+			}
+		}
+	}
+	"System"
+	{
+		"Bluetooth"
+		{
+			"Enabled"		"0"
+		}
+	}
+}
+VDFEOF
+out="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case1.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q '(updated)' <<<"$out"
+grep -q '"Enabled"[[:space:]]*"1"' "${BT_TMP}/case1.vdf"
+grep -q '{test_braces},platform:Linux,' "${BT_TMP}/case1.vdf"
+grep -q '^// leading comment$' "${BT_TMP}/case1.vdf"
+
+# Case 2: Already Enabled "1" -> mtime and bytes untouched
+python3 - "${BT_TMP}/case1.vdf" "${GAMEMODE_BT_SYNC}" <<'PYEOF'
+import os, subprocess, sys, time
+p, helper = sys.argv[1], sys.argv[2]
+os.utime(p, (1700000000, 1700000000))
+before_bytes = open(p, "rb").read()
+before_ns = os.stat(p).st_mtime_ns
+env = os.environ.copy()
+env["OPD_BT_POWERED_OVERRIDE"] = "1"
+env["OPD_STEAM_CONFIG_VDF"] = p
+res = subprocess.run(["python3", helper], env=env, capture_output=True, text=True, check=True)
+assert "unchanged" in res.stdout
+assert os.stat(p).st_mtime_ns == before_ns
+assert open(p, "rb").read() == before_bytes
+PYEOF
+
+# Case 3: Missing System section -> inserts System.Bluetooth.Enabled=1 and is idempotent
+cat > "${BT_TMP}/case3.vdf" <<'VDFEOF'
+"InstallConfigStore"
+{
+	"WebStorage"
+	{
+		"continuously_render_store"		"false"
+	}
+}
+VDFEOF
+out="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case3.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q '(inserted-system)' <<<"$out"
+out2="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case3.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q 'unchanged' <<<"$out2"
+
+# Case 4: Existing System without Bluetooth -> inserts Bluetooth inside System keeping siblings
+cat > "${BT_TMP}/case4.vdf" <<'VDFEOF'
+"InstallConfigStore"
+{
+	"System"
+	{
+		"Display"
+		{
+			"Scale"		"1"
+		}
+	}
+}
+VDFEOF
+out="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case4.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q '(inserted-bluetooth)' <<<"$out"
+grep -q '"Scale"[[:space:]]*"1"' "${BT_TMP}/case4.vdf"
+out2="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case4.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q 'unchanged' <<<"$out2"
+
+# Case 5: BT off -> leaves Enabled "0" untouched
+sed -i 's/"1"/"0"/' "${BT_TMP}/case1.vdf"
+out="$(OPD_BT_POWERED_OVERRIDE=0 OPD_STEAM_CONFIG_VDF="${BT_TMP}/case1.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q 'bluetooth off' <<<"$out"
+grep -q '"Enabled"[[:space:]]*"0"' "${BT_TMP}/case1.vdf"
+
+# Case 6: Missing file and malformed VDF -> exit 0 without modifying malformed input
+out="$(OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/nonexistent.vdf" python3 "${GAMEMODE_BT_SYNC}")"
+grep -q 'not present' <<<"$out"
+printf '"InstallConfigStore"\n{\n\t"Broken"\n' > "${BT_TMP}/malformed.vdf"
+OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/malformed.vdf" python3 "${GAMEMODE_BT_SYNC}" 2>"${BT_TMP}/mal.err"
+grep -q 'malformed' "${BT_TMP}/mal.err"
+test "$(wc -l < "${BT_TMP}/malformed.vdf")" -eq 3
 
 # Live read-only smoke test on real /sys
 python3 "${OPD_POWER}" status >/dev/null

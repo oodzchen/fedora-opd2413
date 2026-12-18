@@ -3421,8 +3421,17 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   2. 实机已安装二进制 `/usr/bin/opd-game --dry-run` 核验：桌面模式保留 `gamescope -W 3392 -H 2400 -w 1440 -h 810 -f -F sgsr -r 120 -- mangohud`（`IN_OUTER_GAMESCOPE=0`、`DISABLE_WEBHELPER_ACQUIRE_RETRY=1`）；`OPD_GAMEMODE_SESSION=1 GAMESCOPE_WAYLAND_DISPLAY=gamescope-0` 下自动跳过嵌套 `gamescope` 与游戏侧 `mangohud`（`IN_OUTER_GAMESCOPE=1`、`MANGOHUD=`、`EXEC: nice -n -10 uclampset -m 1024 -- echo hi`）。
   3. `SELinux Enforcing` 零 AVC、`/boot/efi/KSHIM.CHO` `1 extent found`。
 
+### 蓝牙手柄连接慢排查与双项修复（`opd2413-gaming-0.1-17.noarch`，预期与判据）
 
-
-
-
-
+- **问题现象与根因定位：**
+  1. **Game Mode 首次/重进时反手关断蓝牙（约 70 s 阻塞）**：`steamui_system.txt` 显示进入 Game Mode 后 Steam 因 `~/.local/share/Steam/config/config.vdf` 的 `System.Bluetooth.Enabled` 未与系统蓝牙当前开启状态同步，连续两次调用 `SetEnabled(..., 0)` 关断 `hci0` 电源，需等待手动或 `rfkill unblock` 重加载 WCN7860 固件后才恢复连入。
+  2. **桌面端蓝牙手柄握手循环与高默认连接间隔（25–78 s 超时）**：系统 `/etc/bluetooth/main.conf` 全为默认注释配置，`hci_core` 默认 `le_conn_min_interval = 30 ms`/`max = 50 ms`、`FastConnectable = false`、`JustWorksRepairing = never`，叠加 `045E:0B13`（BLE HOGP）在重连/配对期出现 `read_pnpid_cb()` ATT `0x0E`（`unlikely error`）及 D-Bus 25 s `PendingCall Error`。
+- **预期改动与验收判据：**
+  1. 新增 `/etc/bluetooth/opd2413-main.conf` 与 systemd drop-in `/usr/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf`（`bluetoothd -f /etc/bluetooth/opd2413-main.conf`），启用 `FastConnectable=true`、`JustWorksRepairing=confirm`、保持 `Privacy=off`（不破坏现有绑定与 `opd-netshare`）、收紧 `[LE]` `MinConnectionInterval=6`/`MaxConnectionInterval=9`/`ConnectionLatency=0`/`ConnectionSupervisionTimeout=200` 及 `ScanIntervalAutoConnect=60`/`ScanWindowAutoConnect=30`，零修改 `bluez` 原有 `/etc/bluetooth/main.conf`。
+  2. 新增 `/usr/libexec/opd2413/opd-gamemode-bt-sync` 并在 [opd-gamemode-steam](../packaging/opd2413-gaming/src/libexec/opd-gamemode-steam) 启动 Steam 前执行：当系统蓝牙已开启（D-Bus `Adapter1.Powered` 或 `/sys/class/bluetooth/.../rfkill*/{soft,hard}` 回退）时，使用完整 VDF 词法器原子更新 `config.vdf` 的 `InstallConfigStore.System.Bluetooth.Enabled = "1"`（保留多行引号值、注释与原始换行，若蓝牙关闭或已是 `"1"` 则不重写文件）。
+  3. 判据：[tests/gaming-test.sh](../tests/gaming-test.sh) 离线全过；`opd2413-gaming-0.1-17.noarch` 装机后 `rpm -V opd2413-gaming bluez tuned tuned-ppd` 零输出、`bluetooth.service` 运行 `-f /etc/bluetooth/opd2413-main.conf` 且 journal 零配置解析错误、`hci0` `Powered: yes` 且已配对设备保留完整、`opd-gamemode-bt-sync` 实机 D-Bus 干跑与真文件检查通过、`running`/`0 failed`/`SELinux Enforcing` 零 AVC/`KSHIM.CHO` `1 extent found`。
+- **离线、装机与真机验收结果（`2026-12-18`，`真机通过`）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 离线全通过（含 [opd2413-main.conf](../packaging/opd2413-gaming/src/bluetooth/opd2413-main.conf) 参数与 Bluetooth Core Spec 监督超时校验、[90-opd2413-bluetooth.conf](../packaging/opd2413-gaming/src/systemd-system/bluetooth.service.d/90-opd2413-bluetooth.conf) drop-in 检查，以及 [opd-gamemode-bt-sync](../packaging/opd2413-gaming/src/libexec/opd-gamemode-bt-sync) 对含多行引号 `{}` 的 VDF、幂等无改写、缺失 `System`/`Bluetooth` 补全、蓝牙关闭跳过和损坏/缺失文件容错 6 组用例）。
+  2. 构建并升级安装 `opd2413-gaming-0.1-17.noarch.rpm`（SHA-256 `94edc7e46b6a892fed31341857bfeadcd6807ad8e20e996658f96f11c9559471`），`sudo rpm -V opd2413-gaming bluez tuned tuned-ppd` 零输出。
+  3. 实机检查：`bluetooth.service` 为 `active (running)`、执行 `/usr/libexec/bluetooth/bluetoothd -f /etc/bluetooth/opd2413-main.conf`、重启后 `journalctl -u bluetooth` 零配置解析或系统参数加载报错、SELinux 标签为 `bluetooth_conf_t` / `bluetooth_unit_file_t`；`hci0` `Powered: yes` 且已有已配对设备全部保留；`/usr/libexec/opd2413/opd-gamemode-bt-sync` 实机 D-Bus 联调将临时 `"Enabled" "0"` 副本修正为 `"1"` 并确认当前真实 `config.vdf` 返回 `already 1 (unchanged)`；整机 `running`、`0 failed`、`SELinux Enforcing` 零 AVC、`/boot/efi/KSHIM.CHO` 保持 `1 extent found`。
+  4. 真机验收：用户实机验证蓝牙手柄连接速度已恢复正常（明显加快，`真机通过`）。
