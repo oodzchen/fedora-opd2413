@@ -29,7 +29,13 @@ opd-power telemetry/profile/bypass-charging CLI.
 install -D -m 0755 %{srcdir}/bin/opd-game %{buildroot}%{_bindir}/opd-game
 install -D -m 0755 %{srcdir}/bin/opd-power %{buildroot}%{_bindir}/opd-power
 install -D -m 0755 %{srcdir}/bin/steam %{buildroot}%{_bindir}/steam
+install -D -m 0755 %{srcdir}/bin/steamos-session-select %{buildroot}%{_bindir}/steamos-session-select
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-session %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-session
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-steam %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-steam
+install -D -m 0644 %{srcdir}/wayland-sessions/opd2413-gamemode.desktop %{buildroot}%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 install -D -m 0644 %{srcdir}/sysctl/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
+install -D -m 0644 %{srcdir}/limits/60-opd2413-gaming.conf %{buildroot}%{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf
+install -D -m 0644 %{srcdir}/systemd-user/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/systemd/user.conf.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/udev/60-opd2413-gaming.rules %{buildroot}%{_prefix}/lib/udev/rules.d/60-opd2413-gaming.rules
 install -D -m 0644 %{srcdir}/tmpfiles/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/tmpfiles.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/environment.d/61-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/environment.d/61-opd2413-gaming.conf
@@ -51,6 +57,10 @@ install -D -m 0644 %{srcdir}/binfmt/zz-opd2413-FEX-x86.conf \
     %{buildroot}%{_prefix}/lib/binfmt.d/zz-opd2413-FEX-x86.conf
 install -D -m 0644 %{srcdir}/binfmt/zz-opd2413-FEX-x86_64.conf \
     %{buildroot}%{_prefix}/lib/binfmt.d/zz-opd2413-FEX-x86_64.conf
+for p in throughput-performance balanced powersave; do
+    install -D -m 0644 "%{srcdir}/tuned/${p}/tuned.conf" \
+        "%{buildroot}%{_sysconfdir}/tuned/profiles/${p}/tuned.conf"
+done
 
 %post
 /usr/lib/systemd/systemd-sysctl /usr/lib/sysctl.d/60-opd2413-gaming.conf >/dev/null 2>&1 || :
@@ -63,12 +73,20 @@ for e in binfmt-dispatcher-x86 binfmt-dispatcher-x86_64 FEX-x86 FEX-x86_64; do
     fi
 done
 systemctl restart systemd-binfmt.service >/dev/null 2>&1 || :
+systemctl try-restart tuned.service tuned-ppd.service >/dev/null 2>&1 || :
 
 %files
 %{_bindir}/opd-game
 %{_bindir}/opd-power
 %{_bindir}/steam
+%{_bindir}/steamos-session-select
+%dir %{_libexecdir}/opd2413
+%{_libexecdir}/opd2413/opd-gamemode-session
+%{_libexecdir}/opd2413/opd-gamemode-steam
+%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 %{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
+%{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf
+%{_prefix}/lib/systemd/user.conf.d/60-opd2413-gaming.conf
 %{_prefix}/lib/udev/rules.d/60-opd2413-gaming.rules
 %{_prefix}/lib/tmpfiles.d/60-opd2413-gaming.conf
 %{_prefix}/lib/environment.d/61-opd2413-gaming.conf
@@ -81,3 +99,9 @@ systemctl restart systemd-binfmt.service >/dev/null 2>&1 || :
 %{_sysconfdir}/binfmt.d/zz-binfmt-dispatcher-x86_64.conf
 %{_sysconfdir}/binfmt.d/FEX-x86.conf
 %{_sysconfdir}/binfmt.d/FEX-x86_64.conf
+%dir %{_sysconfdir}/tuned/profiles/throughput-performance
+%config(noreplace) %{_sysconfdir}/tuned/profiles/throughput-performance/tuned.conf
+%dir %{_sysconfdir}/tuned/profiles/balanced
+%config(noreplace) %{_sysconfdir}/tuned/profiles/balanced/tuned.conf
+%dir %{_sysconfdir}/tuned/profiles/powersave
+%config(noreplace) %{_sysconfdir}/tuned/profiles/powersave/tuned.conf

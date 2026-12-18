@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=OPD2413 Game Mode (Gamescope)
+Comment=Dedicated KMS/DRM Gamescope session bypassing KDE Plasma compositing
+Exec=/usr/libexec/opd2413/opd-gamemode-session
+Type=Application
+DesktopNames=gamescope

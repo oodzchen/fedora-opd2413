@@ -6,13 +6,13 @@
 #
 # Steam Launch Options examples:
 #   opd-game %command%
-#   opd-game fast %command%
+#   opd-game --dx12-opt --no-smc fastest %command%
 #   opd-game --gamescope --res 1696x1200 --fps 60 fast %command%
-#   opd-game --gamescope --res 1920x1200 --scaler fsr fastest %command%
+#   opd-game --gamescope --res 1280x800 --scaler sgsr --dx12-opt fastest %command%
 #
 # Presets:
-#   balanced  (default) ntsync + WineD3D Vulkan + x87 reduced precision + uclamp 256
-#   fast      balanced + uclamp 320 (faster big-core ramp for demanding 3D titles)
+#   balanced  (default) ntsync + WineD3D Vulkan + x87 reduced + fast TSO + uclamp 256
+#   fast      balanced + uclamp 1024 + nice -10 (if permitted) for full-clock schedutil ramp
 #   fastest   fast + FEX_TSOENABLED=0 (largest x86 CPU win; test per game)
 #   compat    strict FEX TSO + split locks + full x87 precision + uclamp 256
 set -euo pipefail
@@ -25,16 +25,21 @@ Options:
   --gamescope           Wrap the game in a nested gamescope compositor
   --res WxH             Internal gamescope render size (default: 1696x1200)
   --out-res WxH         Output gamescope display size (default: 3392x2400)
-  --scaler MODE         Gamescope scaler: fsr|nis|integer|linear|pixel (default: fsr)
+  --scaler MODE         Gamescope scaler: sgsr|fsr|nis|integer|linear|pixel (default: sgsr)
   --fps N               Limit gamescope framerate (passes -r N)
   --fps-limit N         Limit DX12/DX11 framerate via VKD3D_FRAME_RATE & DXVK_FRAME_RATE
+  --present-mode MODE   Vulkan WSI V-sync mode: immediate|mailbox|relaxed|fifo
+  --turnip MODE         Turnip ICD: auto|system|<variant> (default: auto)
+  --cores SPEC          Bind CPU cores & Wine topology: all|perf|prime|cpulist
+  --nice N              Set process niceness (-20..19)
   --uclamp N            Override task uclamp.min (0..1024; 0 disables uclampset)
   --no-smc              Set FEX_SMCCHECKS=none (cuts Arxan/mtrack stutter; test per game)
   --dx12-opt            Enable DX12/VKD3D-Proton UMA optimizations (nodxr, low-latency)
+  --no-dx12-opt         Disable automatic DX12 optimizations in KDE Performance mode
   --mangohud            Enable MangoHud overlay (if installed)
   --log-perf DIR        Enable MangoHud CSV logging into DIR (toggle with Shift+F2)
   --wayland             Enable Proton native Wayland driver (PROTON_ENABLE_WAYLAND=1)
-  --vk-icd PATH         Override Vulkan ICD JSON for this game only
+  --vk-icd PATH         Override Vulkan ICD JSON explicitly for this game
   --dry-run             Print the resolved environment and command, then exit
   -h, --help            Show this help message
 EOF
@@ -45,12 +50,17 @@ PRESET_SET=0
 USE_GAMESCOPE=0
 INT_RES="1696x1200"
 OUT_RES="3392x2400"
-SCALER="fsr"
+SCALER="sgsr"
 FPS_LIMIT=""
 DX_FPS_LIMIT=""
+PRESENT_MODE=""
+TURNIP_MODE="auto"
+CORES_SPEC=""
+NICE_VAL=""
 UCLAMP_OVERRIDE=""
 NO_SMC=0
 DX12_OPT=0
+NO_DX12_OPT=0
 USE_MANGOHUD=0
 LOG_PERF_DIR=""
 USE_WAYLAND=0
@@ -92,6 +102,22 @@ while [[ $# -gt 0 ]]; do
             DX_FPS_LIMIT="${2:?--fps-limit requires an integer}"
             shift 2
             ;;
+        --present-mode)
+            PRESENT_MODE="${2:?--present-mode requires immediate|mailbox|relaxed|fifo}"
+            shift 2
+            ;;
+        --turnip)
+            TURNIP_MODE="${2:?--turnip requires auto|system|NAME}"
+            shift 2
+            ;;
+        --cores)
+            CORES_SPEC="${2:?--cores requires all|perf|prime|cpulist}"
+            shift 2
+            ;;
+        --nice)
+            NICE_VAL="${2:?--nice requires -20..19}"
+            shift 2
+            ;;
         --uclamp)
             UCLAMP_OVERRIDE="${2:?--uclamp requires 0..1024}"
             shift 2
@@ -102,6 +128,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dx12-opt)
             DX12_OPT=1
+            shift
+            ;;
+        --no-dx12-opt)
+            NO_DX12_OPT=1
             shift
             ;;
         --mangohud)
@@ -173,6 +203,106 @@ if [[ -n "$DX_FPS_LIMIT" && ! "$DX_FPS_LIMIT" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
+if [[ -n "$PRESENT_MODE" ]]; then
+    case "$PRESENT_MODE" in
+        immediate|mailbox|relaxed|fifo)
+            export MESA_VK_WSI_PRESENT_MODE="$PRESENT_MODE"
+            ;;
+        *)
+            echo "opd-game: invalid --present-mode '$PRESENT_MODE'" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+CORE_LIST=""
+if [[ -n "$CORES_SPEC" ]]; then
+    case "$CORES_SPEC" in
+        all)   CORE_LIST="0-7" ;;
+        perf)  CORE_LIST="0-5" ;;
+        prime) CORE_LIST="6-7" ;;
+        *)
+            if [[ ! "$CORES_SPEC" =~ ^[0-9,-]+$ ]]; then
+                echo "opd-game: invalid --cores '$CORES_SPEC'" >&2
+                exit 2
+            fi
+            CORE_LIST="$CORES_SPEC"
+            ;;
+    esac
+    # Expand ranges/lists into explicit comma-separated CPU indices for Wine topology.
+    EXPANDED_CPUS=()
+    IFS=',' read -ra _parts <<<"$CORE_LIST"
+    for _p in "${_parts[@]}"; do
+        if [[ "$_p" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            _lo="${BASH_REMATCH[1]}"
+            _hi="${BASH_REMATCH[2]}"
+            if (( _hi < _lo )); then
+                echo "opd-game: invalid --cores range '$_p'" >&2
+                exit 2
+            fi
+            for (( _c=_lo; _c<=_hi; _c++ )); do
+                EXPANDED_CPUS+=("$_c")
+            done
+        elif [[ "$_p" =~ ^[0-9]+$ ]]; then
+            EXPANDED_CPUS+=("$_p")
+        else
+            echo "opd-game: invalid --cores token '$_p'" >&2
+            exit 2
+        fi
+    done
+    _topo_list=$(IFS=,; echo "${EXPANDED_CPUS[*]}")
+    _topo="${#EXPANDED_CPUS[@]}:${_topo_list}"
+    export WINE_CPU_TOPOLOGY="${WINE_CPU_TOPOLOGY:-$_topo}"
+    export PROTON_CPU_TOPOLOGY="${PROTON_CPU_TOPOLOGY:-$_topo}"
+fi
+
+if [[ -n "$NICE_VAL" ]]; then
+    if [[ ! "$NICE_VAL" =~ ^-?[0-9]+$ ]] || (( NICE_VAL < -20 || NICE_VAL > 19 )); then
+        echo "opd-game: invalid --nice '$NICE_VAL' (expected -20..19)" >&2
+        exit 2
+    fi
+fi
+
+detect_kde_power_profile() {
+    if [[ -n "${OPD_POWER_PROFILE_OVERRIDE:-}" ]]; then
+        printf '%s\n' "$OPD_POWER_PROFILE_OVERRIDE"
+        return 0
+    fi
+    if [[ -r /etc/tuned/active_profile ]]; then
+        local raw
+        raw=$(< /etc/tuned/active_profile)
+        raw="${raw//$'\n'/}"
+        raw="${raw## }"
+        raw="${raw%% }"
+        case "$raw" in
+            throughput-performance) printf 'performance\n'; return 0 ;;
+            powersave)              printf 'power-saver\n'; return 0 ;;
+            balanced*)              printf 'balanced\n'; return 0 ;;
+            "")                     ;;
+            *)                      printf '%s\n' "$raw"; return 0 ;;
+        esac
+    fi
+    if command -v busctl >/dev/null 2>&1; then
+        local prop
+        prop=$(busctl --timeout=1 get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile 2>/dev/null || true)
+        if [[ "$prop" =~ ^s\ \"([^\"]+)\"$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+    printf 'unknown\n'
+}
+
+KDE_POWER_PROFILE=$(detect_kde_power_profile)
+if [[ "$KDE_POWER_PROFILE" == "performance" ]]; then
+    if [[ "$PRESET_SET" -eq 0 ]]; then
+        PRESET="fast"
+    fi
+    if [[ "$NO_DX12_OPT" -eq 0 && "$PRESET" != "compat" ]]; then
+        DX12_OPT=1
+    fi
+fi
+
 # Base Proton / WineD3D / Mesa defaults
 export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
 export PROTON_NO_ESYNC="${PROTON_NO_ESYNC:-0}"
@@ -184,6 +314,14 @@ export PROTON_USE_PIPEWIRE="${PROTON_USE_PIPEWIRE:-0}"
 export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
 export WINE_D3D_CONFIG="${WINE_D3D_CONFIG:-renderer=vulkan}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
+export MESA_GLSL_CACHE_MAX_SIZE="${MESA_GLSL_CACHE_MAX_SIZE:-8G}"
+export DXVK_HUD="${DXVK_HUD:-none}"
+export DISABLE_WEBHELPER_ACQUIRE_RETRY="${DISABLE_WEBHELPER_ACQUIRE_RETRY:-1}"
+
+IN_OUTER_GAMESCOPE=0
+if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || "${OPD_GAMEMODE_SESSION:-0}" == "1" ]]; then
+    IN_OUTER_GAMESCOPE=1
+fi
 
 UCLAMP_MIN=256
 case "$PRESET" in
@@ -193,6 +331,9 @@ case "$PRESET" in
         export FEX_PROFILESTATS="${FEX_PROFILESTATS:-0}"
         export FEX_SILENTLOG="${FEX_SILENTLOG:-1}"
         export FEX_OUTPUTLOG="${FEX_OUTPUTLOG:-no}"
+        export FEX_VECTORTSOENABLED="${FEX_VECTORTSOENABLED:-0}"
+        export FEX_MEMCPYSETTSOENABLED="${FEX_MEMCPYSETTSOENABLED:-0}"
+        export FEX_HALFBARRIERTSOENABLED="${FEX_HALFBARRIERTSOENABLED:-1}"
         UCLAMP_MIN=256
         ;;
     fast)
@@ -201,7 +342,10 @@ case "$PRESET" in
         export FEX_PROFILESTATS="${FEX_PROFILESTATS:-0}"
         export FEX_SILENTLOG="${FEX_SILENTLOG:-1}"
         export FEX_OUTPUTLOG="${FEX_OUTPUTLOG:-no}"
-        UCLAMP_MIN=320
+        export FEX_VECTORTSOENABLED="${FEX_VECTORTSOENABLED:-0}"
+        export FEX_MEMCPYSETTSOENABLED="${FEX_MEMCPYSETTSOENABLED:-0}"
+        export FEX_HALFBARRIERTSOENABLED="${FEX_HALFBARRIERTSOENABLED:-1}"
+        UCLAMP_MIN=1024
         ;;
     fastest)
         export FEX_X87REDUCEDPRECISION=1
@@ -213,16 +357,25 @@ case "$PRESET" in
         export FEX_VECTORTSOENABLED=0
         export FEX_MEMCPYSETTSOENABLED=0
         export FEX_HALFBARRIERTSOENABLED=0
-        UCLAMP_MIN=320
+        export FEX_STRICTINPROCESSSPLITLOCKS="${FEX_STRICTINPROCESSSPLITLOCKS:-0}"
+        UCLAMP_MIN=1024
         ;;
     compat)
         export FEX_TSOENABLED=1
         export FEX_VECTORTSOENABLED=1
+        export FEX_MEMCPYSETTSOENABLED=1
+        export FEX_HALFBARRIERTSOENABLED=1
         export FEX_STRICTINPROCESSSPLITLOCKS=1
         export FEX_X87REDUCEDPRECISION=0
         UCLAMP_MIN=256
         ;;
 esac
+
+if [[ -z "$NICE_VAL" && ( "$PRESET" == "fast" || "$PRESET" == "fastest" ) ]]; then
+    if nice -n -10 true 2>/dev/null; then
+        NICE_VAL="-10"
+    fi
+fi
 
 if [[ "$NO_SMC" -eq 1 ]]; then
     export FEX_SMCCHECKS=none
@@ -259,9 +412,48 @@ if [[ -n "$UCLAMP_OVERRIDE" ]]; then
     UCLAMP_MIN="$UCLAMP_OVERRIDE"
 fi
 
+TURNIP_ROOT="${OPD_TURNIP_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/opd2413-turnip}"
+RESOLVED_ICD=""
 if [[ -n "$VK_ICD_OVERRIDE" ]]; then
-    export VK_DRIVER_FILES="$VK_ICD_OVERRIDE"
-    export VK_ICD_FILENAMES="$VK_ICD_OVERRIDE"
+    RESOLVED_ICD="$VK_ICD_OVERRIDE"
+elif [[ "$TURNIP_MODE" == "system" ]]; then
+    RESOLVED_ICD=""
+elif [[ "$TURNIP_MODE" == "auto" ]]; then
+    if [[ -f "${TURNIP_ROOT}/default/icd.aarch64.json" ]]; then
+        RESOLVED_ICD="${TURNIP_ROOT}/default/icd.aarch64.json"
+    fi
+else
+    if [[ "$TURNIP_MODE" == *"/"* || "$TURNIP_MODE" == *":"* ]]; then
+        echo "opd-game: invalid --turnip variant '$TURNIP_MODE'" >&2
+        exit 2
+    fi
+    CANDIDATE_ICD="${TURNIP_ROOT}/${TURNIP_MODE}/icd.aarch64.json"
+    if [[ ! -f "$CANDIDATE_ICD" ]]; then
+        echo "opd-game: Turnip variant '$TURNIP_MODE' not found at '$CANDIDATE_ICD'" >&2
+        exit 2
+    fi
+    RESOLVED_ICD="$CANDIDATE_ICD"
+fi
+
+if [[ -n "$RESOLVED_ICD" ]]; then
+    if [[ -n "$VK_ICD_OVERRIDE" ]]; then
+        export VK_DRIVER_FILES="$RESOLVED_ICD"
+        export VK_ICD_FILENAMES="$RESOLVED_ICD"
+    else
+        # Keep guest x86/x86_64 Turnip manifests appended so FEX native x86_64 games
+        # still find their guest ICD while ARM64EC Proton uses the standalone driver.
+        ICD_LIST="${RESOLVED_ICD}:/usr/share/vulkan/icd.d/freedreno_icd.x86_64.json:/usr/share/vulkan/icd.d/freedreno_icd.i686.json"
+        export VK_DRIVER_FILES="$ICD_LIST"
+        export VK_ICD_FILENAMES="$ICD_LIST"
+    fi
+    if [[ -n "${STEAM_COMPAT_SHADER_PATH:-}" && "${STEAM_COMPAT_SHADER_PATH}" == /* && -z "${VKD3D_SHADER_CACHE_PATH:-}" ]]; then
+        _drv_key=$(printf '%s' "$RESOLVED_ICD" | sha256sum | cut -c1-16)
+        _vkd3d_cache="${STEAM_COMPAT_SHADER_PATH}/vkd3d-${_drv_key}"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            mkdir -p "$_vkd3d_cache" 2>/dev/null || true
+        fi
+        export VKD3D_SHADER_CACHE_PATH="$_vkd3d_cache"
+    fi
 fi
 
 CMD=("$@")
@@ -277,60 +469,98 @@ if [[ -n "$LOG_PERF_DIR" ]]; then
 fi
 
 if [[ "$USE_MANGOHUD" -eq 1 ]]; then
-    export MANGOHUD=1
-    if command -v mangohud >/dev/null 2>&1; then
-        CMD=(mangohud "${CMD[@]}")
+    if [[ "${OPD_GAMEMODE_SESSION:-0}" == "1" && -z "$LOG_PERF_DIR" ]]; then
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            echo "opd-game: inside Game Mode (--mangoapp active); skipping game mangohud layer" >&2
+        fi
+    else
+        export MANGOHUD=1
+        if command -v mangohud >/dev/null 2>&1; then
+            CMD=(mangohud "${CMD[@]}")
+        fi
     fi
 fi
 
 if [[ "$USE_GAMESCOPE" -eq 1 ]]; then
-    if ! command -v gamescope >/dev/null 2>&1 && [[ "$DRY_RUN" -eq 0 ]]; then
-        echo "opd-game: --gamescope requested but 'gamescope' is not installed" >&2
-        exit 127
+    if [[ "$IN_OUTER_GAMESCOPE" -eq 1 ]]; then
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            echo "opd-game: already inside gamescope session; skipping nested --gamescope" >&2
+        fi
+    else
+        if ! command -v gamescope >/dev/null 2>&1 && [[ "$DRY_RUN" -eq 0 ]]; then
+            echo "opd-game: --gamescope requested but 'gamescope' is not installed" >&2
+            exit 127
+        fi
+        export GAMESCOPE_FORCE_VULKAN_REALTIME="${GAMESCOPE_FORCE_VULKAN_REALTIME:-1}"
+        GS=(gamescope -W "$OUT_W" -H "$OUT_H" -w "$INT_W" -h "$INT_H" -f)
+        case "$SCALER" in
+            sgsr)    GS+=(-F sgsr) ;;
+            fsr)     GS+=(-F fsr) ;;
+            nis)     GS+=(-F nis) ;;
+            integer) GS+=(-S integer) ;;
+            linear)  GS+=(-F linear) ;;
+            pixel)   GS+=(-F pixel) ;;
+            *)
+                echo "opd-game: invalid --scaler '$SCALER'" >&2
+                exit 2
+                ;;
+        esac
+        if [[ -n "$FPS_LIMIT" ]]; then
+            GS+=(-r "$FPS_LIMIT")
+        fi
+        CMD=("${GS[@]}" -- "${CMD[@]}")
     fi
-    GS=(gamescope -W "$OUT_W" -H "$OUT_H" -w "$INT_W" -h "$INT_H" -f)
-    case "$SCALER" in
-        fsr)     GS+=(-F fsr) ;;
-        nis)     GS+=(-F nis) ;;
-        integer) GS+=(-S integer) ;;
-        linear)  GS+=(-F linear) ;;
-        pixel)   GS+=(-F pixel) ;;
-        *)
-            echo "opd-game: invalid --scaler '$SCALER'" >&2
-            exit 2
-            ;;
-    esac
-    if [[ -n "$FPS_LIMIT" ]]; then
-        GS+=(-r "$FPS_LIMIT")
-    fi
-    CMD=("${GS[@]}" -- "${CMD[@]}")
+fi
+
+if [[ -n "$CORE_LIST" ]] && command -v taskset >/dev/null 2>&1; then
+    CMD=(taskset -c "$CORE_LIST" "${CMD[@]}")
 fi
 
 if (( UCLAMP_MIN > 0 )) && command -v uclampset >/dev/null 2>&1; then
     CMD=(uclampset -m "$UCLAMP_MIN" -- "${CMD[@]}")
 fi
 
+if [[ -n "$NICE_VAL" ]] && command -v nice >/dev/null 2>&1; then
+    CMD=(nice -n "$NICE_VAL" "${CMD[@]}")
+fi
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf 'KDE_POWER_PROFILE=%s\n' "$KDE_POWER_PROFILE"
     printf 'PRESET=%s\n' "$PRESET"
+    printf 'TURNIP_MODE=%s\n' "$TURNIP_MODE"
+    printf 'SCALER=%s\n' "$SCALER"
     printf 'PROTON_USE_NTSYNC=%s\n' "${PROTON_USE_NTSYNC:-}"
     printf 'PULSE_LATENCY_MSEC=%s\n' "${PULSE_LATENCY_MSEC:-}"
     printf 'WINE_D3D_CONFIG=%s\n' "${WINE_D3D_CONFIG:-}"
     printf 'MESA_SHADER_CACHE_MAX_SIZE=%s\n' "${MESA_SHADER_CACHE_MAX_SIZE:-}"
+    printf 'MESA_GLSL_CACHE_MAX_SIZE=%s\n' "${MESA_GLSL_CACHE_MAX_SIZE:-}"
+    printf 'DXVK_HUD=%s\n' "${DXVK_HUD:-}"
+    printf 'MESA_VK_WSI_PRESENT_MODE=%s\n' "${MESA_VK_WSI_PRESENT_MODE:-}"
     printf 'FEX_X87REDUCEDPRECISION=%s\n' "${FEX_X87REDUCEDPRECISION:-}"
     printf 'FEX_MULTIBLOCK=%s\n' "${FEX_MULTIBLOCK:-}"
     printf 'FEX_PROFILESTATS=%s\n' "${FEX_PROFILESTATS:-}"
     printf 'FEX_SMCCHECKS=%s\n' "${FEX_SMCCHECKS:-}"
     printf 'FEX_TSOENABLED=%s\n' "${FEX_TSOENABLED:-}"
     printf 'FEX_VECTORTSOENABLED=%s\n' "${FEX_VECTORTSOENABLED:-}"
+    printf 'FEX_MEMCPYSETTSOENABLED=%s\n' "${FEX_MEMCPYSETTSOENABLED:-}"
+    printf 'FEX_HALFBARRIERTSOENABLED=%s\n' "${FEX_HALFBARRIERTSOENABLED:-}"
     printf 'FEX_STRICTINPROCESSSPLITLOCKS=%s\n' "${FEX_STRICTINPROCESSSPLITLOCKS:-}"
     printf 'PROTON_VKD3D_LOWLATENCY=%s\n' "${PROTON_VKD3D_LOWLATENCY:-}"
     printf 'VKD3D_CONFIG=%s\n' "${VKD3D_CONFIG:-}"
+    printf 'VKD3D_SHADER_CACHE_PATH=%s\n' "${VKD3D_SHADER_CACHE_PATH:-}"
     printf 'VKD3D_FRAME_RATE=%s\n' "${VKD3D_FRAME_RATE:-}"
     printf 'DXVK_FRAME_RATE=%s\n' "${DXVK_FRAME_RATE:-}"
     printf 'PROTON_ENABLE_WAYLAND=%s\n' "${PROTON_ENABLE_WAYLAND:-}"
     printf 'DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER=%s\n' "${DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER:-}"
+    printf 'GAMESCOPE_FORCE_VULKAN_REALTIME=%s\n' "${GAMESCOPE_FORCE_VULKAN_REALTIME:-}"
+    printf 'DISABLE_WEBHELPER_ACQUIRE_RETRY=%s\n' "${DISABLE_WEBHELPER_ACQUIRE_RETRY:-}"
+    printf 'IN_OUTER_GAMESCOPE=%s\n' "$IN_OUTER_GAMESCOPE"
+    printf 'MANGOHUD=%s\n' "${MANGOHUD:-}"
     printf 'MANGOHUD_CONFIG=%s\n' "${MANGOHUD_CONFIG:-}"
     printf 'VK_DRIVER_FILES=%s\n' "${VK_DRIVER_FILES:-}"
+    printf 'CORES=%s\n' "$CORE_LIST"
+    printf 'WINE_CPU_TOPOLOGY=%s\n' "${WINE_CPU_TOPOLOGY:-}"
+    printf 'NICE_VAL=%s\n' "$NICE_VAL"
     printf 'UCLAMP_MIN=%s\n' "$UCLAMP_MIN"
     printf 'EXEC:'
     printf ' %q' "${CMD[@]}"

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Session switch handler invoked by Steam GamepadUI ("Switch to Desktop") and
+# desktop helpers on OPD2413.
+set -euo pipefail
+
+read_pid() {
+    local f="$1" p=""
+    if [[ -r "$f" ]]; then
+        IFS= read -r p < "$f" || true
+    fi
+    if [[ "$p" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$p"
+    fi
+}
+
+pid_alive() {
+    local p="${1:-}"
+    [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null
+}
+
+wait_pid_exit() {
+    local p="$1" checks="$2" i
+    for (( i = 0; i < checks; i++ )); do
+        pid_alive "$p" || return 0
+        sleep 0.1
+    done
+    ! pid_alive "$p"
+}
+
+target="${1:-gamescope}"
+
+case "$target" in
+    plasma|plasma-persistent|desktop)
+        STATE_DIR="${OPD_GAMEMODE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp/opd-gamemode-${UID}}/opd-gamemode}"
+        mkdir -p -m 0700 "$STATE_DIR"
+        touch "${STATE_DIR}/exit.flag"
+
+        if [[ "${OPD_SESSION_SELECT_NO_STEAM_SHUTDOWN:-0}" != "1" && -x /usr/bin/steam ]]; then
+            /usr/bin/steam -shutdown >/dev/null 2>&1 &
+        fi
+
+        gs_pid="$(read_pid "${STATE_DIR}/gamescope.pid")"
+        wrapper_pid="$(read_pid "${STATE_DIR}/steam-wrapper.pid")"
+
+        if [[ -n "$gs_pid" || -n "$wrapper_pid" ]]; then
+            if pid_alive "$gs_pid"; then
+                wait_pid_exit "$gs_pid" 25 || true
+            elif pid_alive "$wrapper_pid"; then
+                wait_pid_exit "$wrapper_pid" 25 || true
+            fi
+
+            if pid_alive "$wrapper_pid"; then
+                kill -TERM "$wrapper_pid" 2>/dev/null || true
+                if pid_alive "$gs_pid"; then
+                    wait_pid_exit "$gs_pid" 20 || true
+                else
+                    wait_pid_exit "$wrapper_pid" 20 || true
+                fi
+            fi
+
+            if pid_alive "$gs_pid"; then
+                comm=""
+                [[ -r "/proc/${gs_pid}/comm" ]] && IFS= read -r comm < "/proc/${gs_pid}/comm" || true
+                if [[ "$comm" == gamescope* || "${OPD_SESSION_SELECT_FORCE_KILL_TEST:-0}" == "1" ]]; then
+                    kill -TERM "$gs_pid" 2>/dev/null || true
+                fi
+            fi
+        elif [[ -n "${XDG_SESSION_ID:-}" ]] && command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-session "$XDG_SESSION_ID"
+        fi
+        ;;
+    gamescope)
+        if command -v qdbus6 >/dev/null 2>&1; then
+            if qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
+                exit 0
+            fi
+        fi
+        if [[ -n "${XDG_SESSION_ID:-}" ]] && command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-session "$XDG_SESSION_ID"
+        fi
+        ;;
+    *)
+        echo "steamos-session-select: unrecognized session '$target'" >&2
+        exit 2
+        ;;
+esac

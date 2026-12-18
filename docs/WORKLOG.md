@@ -3336,5 +3336,93 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
      - 执行 1 轮 `rtcwake -m no -s 8 && systemctl suspend`（`s2idle`）休眠唤醒验收：`suspend_stats` `success=1, fail=0`；`11:09:37` 唤醒瞬间 `wpa_supplicant` 直接输出 `wlp1s0: CTRL-EVENT-REGDOM-CHANGE init=DRIVER type=COUNTRY alpha2=CN`，此前每次 `s2idle` 必现的 `alpha2=US` 与 `Channel list changed: 6 GHz was enabled` 彻底消除，`iw reg get` 唤醒即刻保持 `global`/`phy#0` 双 `country CN`；`opd-netshare` 收到 `RFCOMM hello` 后拉起 `5220 MHz` AP，在发送凭据后 `< 1 s` 内一次完成 `AP-STA-CONNECTED` + `EAPOL-4WAY-HS-COMPLETED` + `DHCPACK` 与 IPv4/IPv6 双栈恢复（`ping -4 223.5.5.5` `2/2` `0%` 丢包 `30.1–38.2 ms`，`ping -6 2400:3200::1` `2/2` `0%` 丢包 `52.2–76.0 ms`）；全程 `running`、`0 failed`、`Enforcing` 零 AVC。
      - 经用户确认已执行 `boot-select default fedora-7.2.15-55.opd2413.conf` 并 `sync` 固化为默认启动内核（保留 `-54`、`-53` 作回退，`/boot/efi/KSHIM.CHO` SHA-256 `5ff00a9b...` 与 `1 extent found` 不变，ESP `370M / 512M`，SELinux `Enforcing` 零 AVC）。
 
+## 2026-12-17
+
+### 游戏性能综合优化：借鉴 `armadaos-freedom` 独立 Turnip / `armada-proton` / 电源档位 / SGSR / 系统限额与独立 Gamescope 会话（预期与判据）
+
+- **现网基线核查（`7.2.15-55.opd2413` + `mesa-vulkan-drivers-26.3.2-2.fc45` + `opd2413-gaming-0.1-9.noarch`）：**
+  - 已核实 `7.2.15-55.opd2413` 内核已内置上游 `gov_step_wise` 温控退阶修复、`gpuss0-7` 105°C、`TEO`、`ntsync`、`CONFIG_SCHED_CLASS_EXT=y` 与 `MGLRU`，本轮无需改动内核、ESP、GPT、`boot_b` 或 `KSHIM.CHO`。
+  - 锁定 5 项主要用户态/策略差距：（1）Fedora 默认 Mesa 26.3.2 命中 MR 42159 DX12 preamble 回归且缺少 `armada-turnip` 的 A8xx/GMEM/coherent-flush 优化；（2）默认 Proton 仍为 `proton-cachyos-11.0-20261015-slr-arm64`，缺少 `armada-proton` 的 UE5 Nanite 公平调度与 Turnip FL 12_2 补丁；（3）`opd-power` 缺「CPU 甜点封顶 + GPU 满血 1100 MHz」与「外接散热器拉高 GPU 下限」档位；（4）`ulimit -n=1024 -l=8192`、`vm.watermark_boost_factor=15000`、`vm.max_map_count=1048576` 偏保守；（5）`opd-game` 未默认使用高通单 Pass SGSR、未自动挂载独立 Turnip 与 `vkd3d-proton` 隔离着色器缓存目录，且缺失可选独立 KMS/DRM Gamescope 游戏会话。
+- **本轮改动范围与预期效果：**
+  1. 新增 [tools/gaming/install-turnip-arm.py](../tools/gaming/install-turnip-arm.py)，按 SHA-256 校验并部署独立 `armada-turnip`（Mesa 27.0-devel，含 `0019`、`0010`、`0023`/`0024`、`0025` 等补丁）及备用 `dd-turnip` 至 `~/.local/share/opd2413-turnip/`，通过 `VK_DRIVER_FILES` 定向注入游戏，完全不覆盖 Fedora 桌面 Mesa。
+  2. 扩展 [tools/gaming/install-proton-arm.py](../tools/gaming/install-proton-arm.py) 支持 `armada-proton`，并排安装 `armada-proton` 与最新 `proton-cachyos`（保留旧版回退）。
+  3. 升级 `opd2413-gaming` 至 `0.1-10.noarch`：新增 `limits.d` / systemd user 限额（`nofile=524288`、`memlock=unlimited`、`nice=-20`）、`sysctl`（`vm.watermark_boost_factor=0`、`vm.max_map_count=2147483642`、`vm.dirty_bytes=268435456`、`vm.dirty_writeback_centisecs=1500`、`fs.inotify.max_user_watches=524288`）、`MESA_GLSL_CACHE_MAX_SIZE=8G`、`opd-power` 新增 `gaming-cool` / 重定位 `gaming`（CPU 2.75/3.07 GHz + GPU 443..1100 MHz） / 新增 `extreme`（GPU 660..1100 MHz）、`opd-game` 默认 SGSR 缩放与 `--turnip` / `--present-mode` / `--cores` / `--nice` 及 FEX TSO 默认优化，以及可选独立 DRM 会话 `OPD2413 Game Mode (Gamescope)`。
+  4. 更新 `~/.fex-emu/Config.json`（`VectorTSOEnabled=0`、`MemcpySetTSOEnabled=0`、`HalfBarrierTSOEnabled=1`、`X87ReducedPrecision=1`）并对 Mesa/Steam/FEX 缓存目录配置 Btrfs `chattr +m`。
+- **验收判据：**
+  1. 独立 Turnip `ldd` 零缺失库，`VK_DRIVER_FILES=.../default/icd.aarch64.json vulkaninfo --summary` 识别 `Turnip Adreno (TM) 830` / `Mesa 27.0.0-devel`，系统默认 `vulkaninfo --summary` 仍保持 Fedora `26.3.2`。
+  2. `armada-proton` 与新版 `proton-cachyos` 在临时独立前缀运行 `proton run cmd.exe /c echo ...` 均通过且无 AVC 拒绝。
+  3. `tests/gaming-test.sh` 离线测试全通过；`opd2413-gaming-0.1-10.noarch` 装机后 `rpm -V` 零输出、`sysctl` 全数生效、新会话 `ulimit -n=524288` / `ulimit -l=unlimited`、`opd-power profile gaming/gaming-cool/extreme/balanced` 精确命中目标频点且 `policy6` 保持 `schedutil`（测后切回 `balanced`）。
+  4. `systemctl is-system-running = running`、`0 failed`、`SELinux Enforcing` 零新增 AVC、`KSHIM.CHO` 保持 `1 extent found`。
+- **实机执行与验收结果（`2026-12-17`，`真机通过`）：**
+  1. **独立 Turnip 部署**：通过 [tools/gaming/install-turnip-arm.py](../tools/gaming/install-turnip-arm.py) 完成 SHA-256 校验与 ARM64 glibc ELF 校验并安装 `armada-turnip-v0.2.2`（SHA-256 `70a0aee8d5a54270a484e4ef370b95bf9babf4a3a7197e6a2faa0f82249a87f1`，设 `default` 软链，`Mesa 27.0.0-devel` / Vulkan `1.4.368`）与备用 `DD-Turnip-v1.7.0`（SHA-256 `88cb2f0664037da4cef29b27b60ca4848b571a596ac2389e1a1f67590f3b0e6c`，`Mesa 27.0.0-devel` / Vulkan `1.4.370`）；`ldd` 零缺失库，`VK_DRIVER_FILES` 定向 `vulkaninfo --summary` 均正常识别 `Turnip Adreno (TM) 830`，不设变量时系统桌面仍保持 Fedora `Mesa 26.3.2`。
+  2. **新版 ARM64EC Proton 部署与冒烟**：扩展 [tools/gaming/install-proton-arm.py](../tools/gaming/install-proton-arm.py) 支持 `armada-proton` 并默认优先选取 `proton-cachyos` SLR 版本，装入 `armada-proton`（`v11.0-20261203-6`，SHA-256 `04b369235a086a3e43e0e02451b673613ea1b7374c2ba2b65b64ab0c78235aa1`，自动补齐 `files/bin -> bin-arm64` 与去 `require_tool_appid`）和 `proton-cachyos-11.0-20261204-slr-arm64`（保留 `20261015` 与 `GE-Proton11-17` 回退）；通过 `opd-game --dx12-opt --no-smc fastest` 在独立临时前缀运行 `proton waitforexitandrun cmd.exe` 均输出 `ntsync: up and running.` 及 `armada-proton_OK` / `proton-cachyos-11.0-20261204-slr-arm64_OK`。
+  3. **`opd2413-gaming-0.1-10.noarch` 离线与真机验收**：[tests/gaming-test.sh](../tests/gaming-test.sh) 离线全通过，产出 `out/rpmbuild/RPMS/noarch/opd2413-gaming-0.1-10.noarch.rpm`（SHA-256 `42a0170b22fb3f086716bb4a737b1d9fe5c5dea277819d49221b28df5e9cd27e`）；`rpm -Uvh --nosignature` 升级后 `rpm -V` 零输出；实测 `vm.watermark_boost_factor = 0`、`vm.max_map_count = 2147483642`、`vm.dirty_bytes = 268435456`、`vm.dirty_writeback_centisecs = 1500`、`fs.inotify.max_user_watches = 524288`、`vm.swappiness = 60`、`kernel.sched_util_clamp_min_rt_default = 64`，新登录会话 `ulimit -n = 524288`、`ulimit -l = unlimited`；`opd-power profile` 实测 `gaming`（CPU `2745`/`3072 MHz` + GPU `443..1100 MHz`）、`gaming-cool`（CPU `2745`/`3072 MHz` + GPU `443..900 MHz`）、`extreme`（CPU `3321`/`3513 MHz` + GPU `660..1100 MHz`）与 `balanced`（测试完切回）均精确命中且 `policy6` 保持 `schedutil`；`opd-game --dry-run` 确认自动注入 `armada-turnip`、`-F sgsr` 与 `GAMESCOPE_FORCE_VULKAN_REALTIME=1`。
+  4. **FEX 配置与缓存优化及整机状态**：`~/.fex-emu/Config.json` 已更新 `VectorTSOEnabled=0`、`MemcpySetTSOEnabled=0`、`HalfBarrierTSOEnabled=1`、`X87ReducedPrecision=1`（保留 `.bak` 备份），Mesa/Steam/FEX 缓存目录已设 Btrfs `chattr +m`（`NOCOMPRESS`）；全程 `systemctl is-system-running = running`、`0 failed`、`SELinux Enforcing` 零 AVC、`KSHIM.CHO` 保持 `1 extent found`（内核/ESP/GPT/`boot_b` 未改）。
+
+### KDE 电源设置「性能」模式原生联动与 `opd2413-gaming-0.1-11.noarch` 升级（预期与判据）
+
+- **改动范围：**
+  1. 新增 `/etc/tuned/profiles/{throughput-performance,balanced,powersave}/tuned.conf`（由 `opd2413-gaming` 以 `%config(noreplace)` 交付，不修改 `/etc/tuned/ppd.conf` 或 `/usr/lib/tuned/profiles/*`）：覆盖 Fedora 原版 `throughput-performance` 强锁 `performance` 4.09 GHz 与篡改 `swappiness=10`/`dirty_bytes=40%` 的行为，将 KDE「性能」模式直接映射为 SM8750 无风扇 GPU 优先档（CPU `schedutil` `2745`/`3072 MHz` + GPU `443..1100 MHz` + `16 ms` + `cpuidle=teo`），「平衡」与「省电」模式分别对应本机 `balanced` 与 `silent` 档，同时保持 `60-opd2413-gaming.conf` sysctl 参数不被覆盖。
+  2. 升级 [opd-game](../packaging/opd2413-gaming/src/bin/opd-game) 自动感知当前 KDE 电源模式（`OPD_POWER_PROFILE_OVERRIDE` -> `/etc/tuned/active_profile` -> `busctl` 回退）：当处于 `performance` 且用户仅传 `opd-game %command%`（未显式指定预设与 `--no-dx12-opt`）时自动升档为 `fast`（`uclamp=320` + FEX 优化）与 `--dx12-opt`（`VKD3D_CONFIG=nodxr` + 低延迟）；同时在 [opd-power](../packaging/opd2413-gaming/src/bin/opd-power) `status` 中增加 `KDE_POWER` 字段显示。
+- **验收判据：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 离线测试全通过；构建并安装 `opd2413-gaming-0.1-11.noarch` 后，`rpm -V opd2413-gaming tuned tuned-ppd` 零差异。
+  2. 通过 KDE PowerDevil 同源 D-Bus 接口（`org.freedesktop.UPower.PowerProfiles` `ActiveProfile`）依次切换 `performance` → `power-saver` → `performance` → `balanced`，每次均精确命中目标 CPU/GPU 频点、`policy6` 保持 `schedutil`、`CPUIDLE=teo`、`vm.swappiness=60`/`vm.dirty_bytes=268435456`/`vm.watermark_boost_factor=0`，且 `opd-game --dry-run` 在 `performance` 下自动升档为 `fast` + `nodxr`、切回 `balanced` 自动恢复 `balanced`。
+  3. `journalctl -u tuned -u tuned-ppd` 零报错、`running`、`0 failed`、`SELinux Enforcing` 零新增 AVC、`KSHIM.CHO` 保持 `1 extent found`。
+- **实机执行与验收结果（`2026-12-17`，在线`真机通过`，待下次冷启动顺带复核）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 离线测试全通过；构建并安装 `opd2413-gaming-0.1-11.noarch.rpm`（SHA-256 `2b7868e5a3d12ea6cc97c950ced0c9bfcaba7066d4a69d906e4bf039599cefa4`），`rpm -V opd2413-gaming tuned tuned-ppd` 全部零差异。
+  2. 通过 `org.freedesktop.UPower.PowerProfiles` `ActiveProfile` 执行 `performance` → `power-saver` → `performance` → `balanced` 全矩阵切换：
+     - `performance`：`KDE_POWER: performance (tuned=throughput-performance)`、`policy0 384..2745 MHz`、`policy6 1017..3072 MHz`、`gov=schedutil`、`CPUIDLE: teo`、GPU `443..1100 MHz` `poll=16 ms`、`vm.swappiness=60`、`vm.dirty_bytes=268435456`、`vm.watermark_boost_factor=0`，`opd-game --dry-run -- echo hi` 自动输出 `PRESET=fast`、`UCLAMP_MIN=320`、`VKD3D_CONFIG=nodxr` 与独立 `armada-turnip` ICD；
+     - `power-saver`：`KDE_POWER: power-saver (tuned=powersave)`、`policy6 1017..2841 MHz`、`gov=schedutil`、GPU `160..832 MHz`、`CPUIDLE: teo`；
+     - `balanced`（最终停留态）：`KDE_POWER: balanced (tuned=balanced)`、`policy0 384..3532 MHz`、`policy6 1017..4089 MHz`、`gov=schedutil`、GPU `160..1100 MHz`、`CPUIDLE: teo`，`opd-game --dry-run` 恢复 `PRESET=balanced`、`UCLAMP_MIN=256`。
+  3. `journalctl -u tuned -u tuned-ppd` 无任何报错、`systemctl is-system-running = running`、`0 failed`、`SELinux Enforcing` 零新增 AVC、`/boot/efi/KSHIM.CHO` 保持 `1 extent found`。
+
+### 《艾尔登法环》瓶颈排查与 `opd2413-gaming-0.1-12.noarch` 修复（预期与判据）
+
+- **排查结论（4 个叠加原因）：**
+  1. `0.1-11` 将 `throughput-performance/tuned.conf` CPU 上限设为 `2745`/`3072 MHz`，实测游戏后 `time_in_state` 显示大小核分别长期顶满 `2745600`（`19757 cs`）与 `3072000`（`17434 cs`）而退出时温度仅 `CPU=38.6°C / GPU=34.1°C`，在 13.2 英寸平板上过早卡死 FEX 单线程吞吐导致 GPU 仅 ~50% 利用率。
+  2. Steam 运行时默认兼容工具映射（`config.vdf` `"0"`）仍指向旧版 `proton-cachyos-11.0-20261015-slr-arm64`（日志实证），未切换至新安装的 `armada-proton`（`v11.0-20261203-6`）或 `proton-cachyos-11.0-20261204-slr-arm64`。
+  3. 游戏 `1245620` 启动选项仍保留 `--gamescope --res 1440x810 --scaler nis --fps 40` 等参数（主动在 KDE 下套 `gamescope` + `--scaler nis` 并限帧 40），游戏 `GraphicsConfig.xml` 为 `BORDERLESS` `1440x810`。
+  4. `armada-proton` 内置 `FEX_Config.json` 默认启用 `"StrictInProcessSplitLocks": "1"`，而 `opd-game` `fastest` 预设未显式导出 `FEX_STRICTINPROCESSSPLITLOCKS=0`。
+- **改动范围与验收判据：**
+  1. 更新 [throughput-performance/tuned.conf](../packaging/opd2413-gaming/src/tuned/throughput-performance/tuned.conf) 为满血 CPU + GPU（`policy0=3532800`、`policy6=4089600`、`schedutil`、`teo`、GPU `443..1100 MHz`）。
+  2. 更新 [opd-game](../packaging/opd2413-gaming/src/bin/opd-game) `fastest` 预设显式导出 `FEX_STRICTINPROCESSSPLITLOCKS="${FEX_STRICTINPROCESSSPLITLOCKS:-0}"`；更新 [tests/gaming-test.sh](../tests/gaming-test.sh) 断言并用 `OPD_POWER_PROFILE_OVERRIDE=balanced` 解耦宿主机当前电源模式。
+  3. 离线测试通过、构建并安装 `opd2413-gaming-0.1-12.noarch` 后 `rpm -V` 零输出；D-Bus 切换 `balanced -> performance` 并停留在 `performance`，核实 `opd-power status`、`opd-game --dry-run fastest`、`tuned`/`tuned-ppd` 日志零报错、`SELinux Enforcing` 零新增 AVC 及 `KSHIM.CHO` `1 extent`。
+- **实机执行与验收结果（`2026-12-17`，在线`真机通过`）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 离线测试全通过；构建并安装 `opd2413-gaming-0.1-12.noarch.rpm`（SHA-256 `9d10d9dfc08b6522dff34ef0e1ce214f5487cb9dd4a0e27724b9e1abb2d44256`），`rpm -V opd2413-gaming tuned tuned-ppd` 零差异。
+  2. `busctl` 切换 `balanced` → `performance` 并停留在 `performance`：`opd-power status` 确认 `policy0` `[range 384..3532 / hw 3532]`、`policy6` `[range 1017..4089 / hw 4089]`、`gov=schedutil`、`CPUIDLE: teo`、`KDE_POWER: performance (tuned=throughput-performance)`，GPU `devfreq sysfs` `min_freq=443000000` / `max_freq=1100000000` / `poll=16`（状态采样期受桌面帧提频瞬时抬高属正常 `devfreq` 行为）；`opd-game --dry-run fastest -- echo hi` 输出 `FEX_STRICTINPROCESSSPLITLOCKS=0`、`PRESET=fastest`、`PROTON_VKD3D_LOWLATENCY=1`、`VKD3D_CONFIG=nodxr`、`UCLAMP_MIN=320`。
+  3. `tuned`/`tuned-ppd` 日志零错误、`SELinux Enforcing` 零 AVC、`KSHIM.CHO` `1 extent found`（因前期 `drkonqi-coredump-processor` 遗留 1 条失败单元，`systemctl is-system-running` 为 `degraded`，与本包无关）。
+
+### 《艾尔登法环》26 FPS / 1958 MHz 低频锁死排查与 `opd2413-gaming-0.1-13.noarch` 修复（预期与判据）
+
+- **排查结论与实机测量对比：**
+  - 游戏截图与 `time_in_state`（`policy0` 77.4 s 停在 `1363 MHz`、`policy6` 停在 `1689–2246 MHz`）表明：在 `CONFIG_UCLAMP_BUCKETS_COUNT=5` + `schedutil` + `kernel.sched_energy_aware=1` 下，`opd-game` 原先的 `uclamp=320` 在 45% 占空比负载下实测仅将 `policy0` 拉到均值 `1382 MHz`（峰值 `1555`）、`policy6` 拉到 `1055 MHz`（峰值 `1401`），形成“CPU 降频 → 渲染提交慢 → GPU 40% 等 CPU”的负反馈；而将 `uclamp` 提到 `1024` 后，同负载下可立即跑满全频并让空载继续在 `schedutil` 下回落至 `556 / 1017 MHz`。
+- **改动范围与验收判据：**
+  1. [opd-game](../packaging/opd2413-gaming/src/bin/opd-game)：将 `fast` 与 `fastest` 预设的 `UCLAMP_MIN` 提升至 `1024`，且在用户未显式传 `--nice`、当前会话允许时自动叠加 `NICE_VAL="-10"`（仍保留 `--uclamp` 与 `--nice` 显式覆盖能力，如 `--uclamp 668` 控温）。
+  2. [tuned 配置](../packaging/opd2413-gaming/src/tuned/throughput-performance/tuned.conf)：保持 `governor=schedutil` 与 `3532`/`4089 MHz` 上限不变，`throughput-performance` 增加 `[sysctl] kernel.sched_energy_aware=0`（避免 EAS 把游戏线程往低频省电簇分散），`balanced`/`powersave` 增加 `kernel.sched_energy_aware=1`。
+  3. [60-opd2413-gaming.conf](../packaging/opd2413-gaming/src/sysctl/60-opd2413-gaming.conf)：保持 `vm.swappiness=60`，显式增加 `vm.page-cluster=0` 减少 ZRAM 单页换入放大。
+  4. 更新 [tests/gaming-test.sh](../tests/gaming-test.sh) 断言，打包并安装 `opd2413-gaming-0.1-13.noarch` 后 `rpm -V` 零输出；验证 `balanced ↔ performance` `kernel.sched_energy_aware` `1/0` 切换、`opd-game fastest` 8 线程 45% 占空比实测跑满 `policy0=3532` / `policy6=4089 MHz` 且退出 `0.5 s` 后回落空闲、`SELinux Enforcing` 零新增 AVC、`KSHIM.CHO` 保持 `1 extent`。
+- **实机执行与验收结果（`2026-12-17`，在线`真机通过`）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过；构建并安装 `opd2413-gaming-0.1-13.noarch.rpm`（SHA-256 `b38f32b031312bbb69a4f3ac07121c43bf5ae995d0a55a53391a577de0db70a4`），`rpm -V opd2413-gaming tuned tuned-ppd` 零差异。
+  2. `busctl` 切换 `balanced`（`kernel.sched_energy_aware=1`）→ `performance`（`kernel.sched_energy_aware=0`）并停留在 `performance`：`vm.swappiness=60`、`vm.page-cluster=0`、`vm.watermark_boost_factor=0`、`vm.max_map_count=2147483642`、`vm.dirty_bytes=268435456`、`KDE_POWER: performance (tuned=throughput-performance)`、`CPUIDLE: teo`；`opd-game --dry-run fastest -- echo hi` 输出 `NICE_VAL=-10`、`UCLAMP_MIN=1024`、`EXEC: nice -n -10 uclampset -m 1024 -- echo hi`。
+  3. 45% 占空比压测 `opd-game fastest`：4 线程下 `policy6` 均值跑满 `4089 MHz`（`policy0` 均值 `1143`），8 线程下 `policy0` 全程均值 `3532 MHz`、`policy6` 全程均值 `4089 MHz`，退出 `0.5 s` 后自动回落至 `556 / 1017 MHz`。`tuned`/`tuned-ppd` 日志零报错、`SELinux Enforcing` 零 AVC、`/boot/efi/KSHIM.CHO` 保持 `1 extent found`。
+
+### Game Mode 会话 `Gamescope WSI Layer Error` 与切回桌面卡死排查及 `opd2413-gaming-0.1-14.noarch` 修复（`2026-12-18`，预期与判据）
+
+- **排查结论：**
+  1. **游戏报 `Gamescope WSI Layer Error`（`CreateSwapchainKHR: Creating swapchain for non-Gamescope swapchain`）**：外层 `OPD2413 Game Mode (Gamescope)` 会话运行 `gamescope --backend drm -e` 时会导出 `GAMESCOPE_WAYLAND_DISPLAY` 并启用 `VkLayer_FROG_gamescope_wsi_aarch64`，而游戏启动项携带的 `opd-game --gamescope --mangohud` 在会话内部再次套娃启动内层 `gamescope` 并叠挂游戏侧 `mangohud`（同时存在仅用于 Steam webhelper 的 `VK_LAYER_webhelper_acquire` 隐式层），导致 `VkLayer_FROG_gamescope_wsi` 钩链失败弹窗。此外外层 `gamescope` 此前未启用 `--xwayland-count 2` 与 `--mangoapp`。
+  2. **「切换到桌面模式」卡死**：`opd-gamemode-session` 先前直接 `exec gamescope ... -- /usr/bin/steam -gamepadui`，缺少 `-steamos3 -steampal -steamdeck` 参数且系统不存在 `/usr/bin/steamos-session-select`，Steam 无法在点击「切换到桌面」时触发会话退出交还 DRM 给 SDDM，同时无法平滑处理 Steam 退出码 `42`（自重启）。
+- **改动范围与验收判据：**
+  1. [opd-game](../packaging/opd2413-gaming/src/bin/opd-game)：默认导出 `DISABLE_WEBHELPER_ACQUIRE_RETRY=1` 屏蔽 webhelper 专用层进入游戏链路；探测 `GAMESCOPE_WAYLAND_DISPLAY` / `OPD_GAMEMODE_SESSION=1` 时自动跳过嵌套 `--gamescope`，在 `OPD_GAMEMODE_SESSION=1`（且未传 `--log-perf`）时跳过游戏侧 `mangohud` 包装让位给外层 `--mangoapp`；保留桌面 KDE 下原有 `--gamescope` + `--mangohud` 行为不变。
+  2. 新增 [opd-gamemode-steam](../packaging/opd2413-gaming/src/libexec/opd-gamemode-steam) 与更新 [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：新增 `--xwayland-count 2`、`--mangoapp`、`OPD_GAMEMODE_SESSION=1` 与受控 Steam 包装（`-gamepadui -steamos3 -steampal -steamdeck`，支持 `42` 重启但在 `exit.flag` 存在时立即退出结束 `gamescope`）。
+  3. 新增 [steamos-session-select](../packaging/opd2413-gaming/src/bin/steamos-session-select) 并在 [opd2413-gaming.spec](../packaging/opd2413-gaming/opd2413-gaming.spec) 收录：`plasma|plasma-persistent|desktop` 写入 `exit.flag`、调用 `/usr/bin/steam -shutdown` 并在超时兜底时 `SIGTERM` 包装进程/`gamescope` 退回 SDDM；`gamescope` 经 `qdbus6 org.kde.Shutdown` / `loginctl` 注销 KDE 回 SDDM。
+  4. **判据**：[tests/gaming-test.sh](../tests/gaming-test.sh) 含嵌套防呆与 `steamos-session-select` 单测全过；打包安装 `0.1-14` 后 `rpm -V` 零输出、`opd-game --dry-run` 桌面/Game Mode 两条路径均符合预期、`SELinux Enforcing` 零 AVC、`KSHIM.CHO` `1 extent`，待用户真机切入 Game Mode 验收实玩与切回桌面。
+- **离线验证与装机结果（`2026-12-18`，`离线通过` + 装机干跑通过，待用户真机交互验收）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过；构建并安装 `opd2413-gaming-0.1-14.noarch.rpm`（SHA-256 `f0fbead9b9f94feb933670557f4c484b584fb724bdd10f9524adc5ec06d01891`），`rpm -V opd2413-gaming tuned tuned-ppd` 零差异；`/usr/bin/steamos-session-select` 与 `/usr/libexec/opd2413/opd-gamemode-steam` 权限 `0755` 就位。
+  2. 实机已安装二进制 `/usr/bin/opd-game --dry-run` 核验：桌面模式保留 `gamescope -W 3392 -H 2400 -w 1440 -h 810 -f -F sgsr -r 120 -- mangohud`（`IN_OUTER_GAMESCOPE=0`、`DISABLE_WEBHELPER_ACQUIRE_RETRY=1`）；`OPD_GAMEMODE_SESSION=1 GAMESCOPE_WAYLAND_DISPLAY=gamescope-0` 下自动跳过嵌套 `gamescope` 与游戏侧 `mangohud`（`IN_OUTER_GAMESCOPE=1`、`MANGOHUD=`、`EXEC: nice -n -10 uclampset -m 1024 -- echo hi`）。
+  3. `SELinux Enforcing` 零 AVC、`/boot/efi/KSHIM.CHO` `1 extent found`。
+
+
+
+
 
 

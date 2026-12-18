@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Supervised Steam GamepadUI entrypoint inside OPD2413 Game Mode (Gamescope).
+# Re-launches Steam on self-restart exit code 42 unless a shutdown signal or
+# steamos-session-select exit flag is present, then exits so gamescope tears down.
+set -euo pipefail
+
+STATE_DIR="${OPD_GAMEMODE_STATE_DIR:-}"
+if [[ -n "$STATE_DIR" ]]; then
+    mkdir -p -m 0700 "$STATE_DIR"
+    printf '%s\n' "$$" > "${STATE_DIR}/steam-wrapper.pid"
+fi
+
+child_pid=""
+pending_signal=0
+
+forward_signal() {
+    local sig_num="$1" sig_name="$2"
+    pending_signal="$sig_num"
+    if [[ -n "$child_pid" ]]; then
+        kill -s "$sig_name" "$child_pid" 2>/dev/null || true
+    fi
+}
+
+trap 'forward_signal 15 TERM' TERM
+trap 'forward_signal 2 INT' INT
+trap 'forward_signal 1 HUP' HUP
+
+while (( pending_signal == 0 )); do
+    if [[ -n "$STATE_DIR" && -e "${STATE_DIR}/exit.flag" ]]; then
+        exit 0
+    fi
+
+    /usr/bin/steam -gamepadui -steamos3 -steampal -steamdeck "$@" &
+    child_pid=$!
+
+    if (( pending_signal != 0 )); then
+        kill -s TERM "$child_pid" 2>/dev/null || true
+    fi
+
+    status=0
+    while :; do
+        status=0
+        wait "$child_pid" || status=$?
+        if (( pending_signal != 0 )) && kill -0 "$child_pid" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    child_pid=""
+
+    if (( pending_signal != 0 )); then
+        exit $(( 128 + pending_signal ))
+    fi
+    if (( status == 42 )) && [[ -z "$STATE_DIR" || ! -e "${STATE_DIR}/exit.flag" ]]; then
+        printf 'opd-gamemode-steam: Steam requested restart (42); relaunching\n' >&2
+        continue
+    fi
+    exit "$status"
+done
+
+exit $(( 128 + pending_signal ))

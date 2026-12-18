@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Optional dedicated DRM/KMS Gamescope Game Mode session for OPD2413.
+# Runs directly on DSI-1 without KDE/KWin compositing overhead.
+set -euo pipefail
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/opd-gamemode-${UID}}/opd-gamemode"
+mkdir -p -m 0700 "$STATE_DIR"
+rm -f "${STATE_DIR}/exit.flag" "${STATE_DIR}/steam-wrapper.pid"
+printf '%s\n' "$$" > "${STATE_DIR}/gamescope.pid"
+
+export OPD_GAMEMODE_SESSION=1
+export OPD_GAMEMODE_STATE_DIR="${STATE_DIR}"
+export GAMESCOPE_FORCE_VULKAN_REALTIME=1
+export STEAM_MULTIPLE_XWAYLANDS=1
+export STEAM_GAMESCOPE_TEARING_SUPPORTED=1
+export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=1
+export STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1
+export STEAM_GAMESCOPE_NIS_SUPPORTED=1
+export STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1
+export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
+export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
+export WINE_D3D_CONFIG="${WINE_D3D_CONFIG:-renderer=vulkan}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
+export MESA_GLSL_CACHE_MAX_SIZE="${MESA_GLSL_CACHE_MAX_SIZE:-8G}"
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
+export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
+
+if ! command -v gamescope >/dev/null 2>&1; then
+    echo "opd-gamemode-session: gamescope not installed" >&2
+    exit 127
+fi
+
+GS_ARGS=(
+    --backend drm
+    --prefer-output DSI-1
+    -W 3392 -H 2400
+    -w 1696 -h 1200
+    -r 120
+    -F sgsr
+    -f -e
+    --xwayland-count 2
+)
+
+if command -v mangoapp >/dev/null 2>&1; then
+    GS_ARGS+=(--mangoapp)
+fi
+
+# Keep gamescope itself on the stable system Mesa driver; individual games
+# launched with opd-game opt into ~/.local/share/opd2413-turnip/default.
+exec gamescope "${GS_ARGS[@]}" -- /usr/libexec/opd2413/opd-gamemode-steam

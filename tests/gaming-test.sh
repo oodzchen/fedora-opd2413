@@ -1,31 +1,73 @@
 #!/usr/bin/env bash
-# Offline tests for opd2413-gaming (opd-game + opd-power).
+# Offline tests for opd2413-gaming (opd-game + opd-power + gamemode + tools).
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OPD_GAME="${ROOT}/packaging/opd2413-gaming/src/bin/opd-game"
 OPD_POWER="${ROOT}/packaging/opd2413-gaming/src/bin/opd-power"
 STEAM_BIN="${ROOT}/packaging/opd2413-gaming/src/bin/steam"
+SESSION_SELECT="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-session-select"
+GAMEMODE_SESSION="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-session"
+GAMEMODE_STEAM="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-steam"
+TURNIP_INST="${ROOT}/tools/gaming/install-turnip-arm.py"
+PROTON_INST="${ROOT}/tools/gaming/install-proton-arm.py"
 
 bash -n "${OPD_GAME}"
 bash -n "${STEAM_BIN}"
-python3 -m py_compile "${OPD_POWER}"
+bash -n "${SESSION_SELECT}"
+bash -n "${GAMEMODE_SESSION}"
+bash -n "${GAMEMODE_STEAM}"
+python3 -m py_compile "${OPD_POWER}" "${TURNIP_INST}" "${PROTON_INST}"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# Fake standalone Turnip dir for deterministic --turnip auto/system/variant tests
+FAKE_TURNIP="${TMP}/turnip"
+mkdir -p "${FAKE_TURNIP}/armada-turnip-v0.2.2" "${FAKE_TURNIP}/dd-turnip-v1.7.0"
+echo '{}' > "${FAKE_TURNIP}/armada-turnip-v0.2.2/icd.aarch64.json"
+echo '{}' > "${FAKE_TURNIP}/dd-turnip-v1.7.0/icd.aarch64.json"
+ln -s "armada-turnip-v0.2.2" "${FAKE_TURNIP}/default"
 
 # 1. opd-game presets & flags (--dry-run)
-out="$("${OPD_GAME}" --dry-run -- echo hi)"
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run -- echo hi)"
 grep -q '^PRESET=balanced$' <<<"$out"
+grep -q '^TURNIP_MODE=auto$' <<<"$out"
+grep -q '^SCALER=sgsr$' <<<"$out"
 grep -q '^PROTON_USE_NTSYNC=1$' <<<"$out"
 grep -q '^PULSE_LATENCY_MSEC=60$' <<<"$out"
 grep -q '^WINE_D3D_CONFIG=renderer=vulkan$' <<<"$out"
+grep -q '^MESA_GLSL_CACHE_MAX_SIZE=8G$' <<<"$out"
+grep -q '^DXVK_HUD=none$' <<<"$out"
 grep -q '^FEX_X87REDUCEDPRECISION=1$' <<<"$out"
+grep -q '^FEX_VECTORTSOENABLED=0$' <<<"$out"
+grep -q '^FEX_MEMCPYSETTSOENABLED=0$' <<<"$out"
+grep -q '^FEX_HALFBARRIERTSOENABLED=1$' <<<"$out"
 grep -q '^UCLAMP_MIN=256$' <<<"$out"
+grep -q "^VK_DRIVER_FILES=${FAKE_TURNIP}/default/icd.aarch64.json:/usr/share/vulkan/icd.d/freedreno_icd.x86_64.json:/usr/share/vulkan/icd.d/freedreno_icd.i686.json$" <<<"$out"
 
-out="$("${OPD_GAME}" --dry-run --gamescope --res 1696x1200 --fps 60 --vk-icd /tmp/tu.json --log-perf /tmp/mh_test --wayland --no-smc --dx12-opt --fps-limit 40 --uclamp 224 fastest -- echo hi)"
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --turnip system -- echo hi)"
+grep -q '^VK_DRIVER_FILES=$' <<<"$out"
+grep -q '^VKD3D_SHADER_CACHE_PATH=$' <<<"$out"
+
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" STEAM_COMPAT_SHADER_PATH="/tmp/sc" "${OPD_GAME}" --dry-run --turnip dd-turnip-v1.7.0 --present-mode immediate --cores perf --nice -5 -- echo hi)"
+grep -q "^VK_DRIVER_FILES=${FAKE_TURNIP}/dd-turnip-v1.7.0/icd.aarch64.json:" <<<"$out"
+grep -q '^VKD3D_SHADER_CACHE_PATH=/tmp/sc/vkd3d-' <<<"$out"
+grep -q '^MESA_VK_WSI_PRESENT_MODE=immediate$' <<<"$out"
+grep -q '^CORES=0-5$' <<<"$out"
+grep -q '^WINE_CPU_TOPOLOGY=6:0,1,2,3,4,5$' <<<"$out"
+grep -q '^NICE_VAL=-5$' <<<"$out"
+
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --gamescope --res 1696x1200 --fps 60 --vk-icd /tmp/tu.json --log-perf /tmp/mh_test --wayland --no-smc --dx12-opt --fps-limit 40 --uclamp 224 fastest -- echo hi)"
 grep -q '^PRESET=fastest$' <<<"$out"
 grep -q '^MESA_SHADER_CACHE_MAX_SIZE=8G$' <<<"$out"
 grep -q '^FEX_MULTIBLOCK=1$' <<<"$out"
 grep -q '^FEX_TSOENABLED=0$' <<<"$out"
+grep -q '^FEX_VECTORTSOENABLED=0$' <<<"$out"
+grep -q '^FEX_MEMCPYSETTSOENABLED=0$' <<<"$out"
+grep -q '^FEX_HALFBARRIERTSOENABLED=0$' <<<"$out"
 grep -q '^FEX_PROFILESTATS=0$' <<<"$out"
+grep -q '^FEX_STRICTINPROCESSSPLITLOCKS=0$' <<<"$out"
 grep -q '^FEX_SMCCHECKS=none$' <<<"$out"
 grep -q '^PROTON_VKD3D_LOWLATENCY=1$' <<<"$out"
 grep -q '^VKD3D_CONFIG=nodxr$' <<<"$out"
@@ -33,20 +75,72 @@ grep -q '^VKD3D_FRAME_RATE=40$' <<<"$out"
 grep -q '^DXVK_FRAME_RATE=40$' <<<"$out"
 grep -q '^PROTON_ENABLE_WAYLAND=1$' <<<"$out"
 grep -q '^DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER=1$' <<<"$out"
+grep -q '^GAMESCOPE_FORCE_VULKAN_REALTIME=1$' <<<"$out"
 grep -q '^MANGOHUD_CONFIG=output_folder=/tmp/mh_test,' <<<"$out"
 grep -q '^UCLAMP_MIN=224$' <<<"$out"
 grep -q '^VK_DRIVER_FILES=/tmp/tu.json$' <<<"$out"
-grep -q 'gamescope -W 3392 -H 2400 -w 1696 -h 1200 -f -F fsr -r 60 -- ' <<<"$out"
+grep -q 'gamescope -W 3392 -H 2400 -w 1696 -h 1200 -f -F sgsr -r 60 -- ' <<<"$out"
 
-out="$("${OPD_GAME}" --dry-run compat -- echo hi)"
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run compat -- echo hi)"
 grep -q '^FEX_TSOENABLED=1$' <<<"$out"
+grep -q '^FEX_VECTORTSOENABLED=1$' <<<"$out"
+grep -q '^FEX_MEMCPYSETTSOENABLED=1$' <<<"$out"
+grep -q '^FEX_HALFBARRIERTSOENABLED=1$' <<<"$out"
 grep -q '^FEX_STRICTINPROCESSSPLITLOCKS=1$' <<<"$out"
 grep -q '^FEX_X87REDUCEDPRECISION=0$' <<<"$out"
 
-# 2. opd-power against a mock sysfs root
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# 1b. KDE power profile integration in opd-game
+out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run -- echo hi)"
+grep -q '^KDE_POWER_PROFILE=performance$' <<<"$out"
+grep -q '^PRESET=fast$' <<<"$out"
+grep -q '^UCLAMP_MIN=1024$' <<<"$out"
+grep -q '^PROTON_VKD3D_LOWLATENCY=1$' <<<"$out"
+grep -q '^VKD3D_CONFIG=nodxr$' <<<"$out"
 
+out="$(OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run -- echo hi)"
+grep -q '^KDE_POWER_PROFILE=balanced$' <<<"$out"
+grep -q '^PRESET=balanced$' <<<"$out"
+grep -q '^UCLAMP_MIN=256$' <<<"$out"
+grep -q '^VKD3D_CONFIG=$' <<<"$out"
+
+out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run compat -- echo hi)"
+grep -q '^PRESET=compat$' <<<"$out"
+grep -q '^VKD3D_CONFIG=$' <<<"$out"
+
+out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run --no-dx12-opt -- echo hi)"
+grep -q '^PRESET=fast$' <<<"$out"
+grep -q '^VKD3D_CONFIG=$' <<<"$out"
+
+# 1c. Validate tuned profile overrides (fanless-safe schedutil + exact caps)
+python3 - "${ROOT}/packaging/opd2413-gaming/src/tuned" <<'PYEOF'
+import configparser
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+for name in ("throughput-performance", "balanced", "powersave"):
+    conf_path = root / name / "tuned.conf"
+    cp = configparser.ConfigParser()
+    cp.optionxform = str
+    assert cp.read(conf_path), f"failed to read {conf_path}"
+    assert cp.get("cpu", "governor") == "schedutil", f"{name} must keep schedutil"
+    assert "vm" not in cp, f"{name} must not override vm section"
+    assert cp.has_section("sysctl") and set(cp.options("sysctl")) == {"kernel.sched_energy_aware"}, (
+        f"{name} sysctl section must only manage kernel.sched_energy_aware"
+    )
+    expected_eas = "0" if name == "throughput-performance" else "1"
+    assert cp.get("sysctl", "kernel.sched_energy_aware") == expected_eas
+
+tp = configparser.ConfigParser()
+tp.optionxform = str
+tp.read(root / "throughput-performance" / "tuned.conf")
+assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "3532800"
+assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "4089600"
+assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/max_freq") == "1100000000"
+assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "443000000"
+PYEOF
+
+# 2. opd-power against a mock sysfs root
 mkdir -p \
     "${TMP}/sys/devices/system/cpu/cpufreq/policy0/schedutil" \
     "${TMP}/sys/devices/system/cpu/cpufreq/policy6/schedutil" \
@@ -58,12 +152,13 @@ mkdir -p \
     "${TMP}/proc/sys/kernel" \
     "${TMP}/proc/sys/vm" \
     "${TMP}/proc/sys/net/core" \
+    "${TMP}/etc/tuned" \
     "${TMP}/dev"
 
 echo "0 1 2 3 4 5" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/related_cpus"
 echo "schedutil" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 echo "performance schedutil" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"
-echo "384000 1800000 3072000 3532800" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies"
+echo "384000 1800000 2745600 3072000 3321600 3532800" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies"
 echo "384000" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq"
 echo "3532800" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
 echo "3532800" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"
@@ -73,11 +168,11 @@ echo "45" > "${TMP}/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_
 echo "6 7" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/related_cpus"
 echo "performance" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor"
 echo "performance schedutil" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_available_governors"
-echo "1017600 2880000 3283200 3513600 4089600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies"
+echo "1017600 2841600 3072000 3283200 3513600 4089600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies"
 echo "1017600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq"
 echo "4089600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 echo "4089600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq"
-echo "2880000" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq"
+echo "2841600" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq"
 echo "45" > "${TMP}/sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us"
 
 echo "teo" > "${TMP}/sys/devices/system/cpu/cpuidle/current_governor"
@@ -85,7 +180,7 @@ echo "menu teo" > "${TMP}/sys/devices/system/cpu/cpuidle/available_governors"
 
 echo "simple_ondemand" > "${TMP}/sys/class/devfreq/3d00000.gpu/governor"
 echo "50" > "${TMP}/sys/class/devfreq/3d00000.gpu/polling_interval"
-echo "160000000 443000000 832000000 900000000 1100000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/available_frequencies"
+echo "160000000 443000000 660000000 832000000 900000000 1100000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/available_frequencies"
 echo "160000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq"
 echo "1100000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq"
 echo "160000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/cur_freq"
@@ -104,13 +199,16 @@ echo "0" > "${TMP}/sys/class/power_supply/qcom-battmgr-bat/charge_control_start_
 echo "100" > "${TMP}/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold"
 
 echo "64" > "${TMP}/proc/sys/kernel/sched_util_clamp_min_rt_default"
-echo "150" > "${TMP}/proc/sys/vm/swappiness"
-echo "536870912" > "${TMP}/proc/sys/vm/dirty_bytes"
+echo "60" > "${TMP}/proc/sys/vm/swappiness"
+echo "0" > "${TMP}/proc/sys/vm/watermark_boost_factor"
+echo "2147483642" > "${TMP}/proc/sys/vm/max_map_count"
+echo "268435456" > "${TMP}/proc/sys/vm/dirty_bytes"
 echo "67108864" > "${TMP}/proc/sys/vm/dirty_background_bytes"
 echo "33554432" > "${TMP}/proc/sys/net/core/rmem_max"
+echo "throughput-performance" > "${TMP}/etc/tuned/active_profile"
 touch "${TMP}/dev/ntsync"
 
-# Fanless safety: performance profile must keep policy6 on schedutil (NOT performance)
+# Fanless safety: performance and extreme profiles must keep policy6 on schedutil
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile performance >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" = "schedutil"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/polling_interval")" = "16"
@@ -118,18 +216,31 @@ test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile silent >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2880000"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile sustained >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3072000"
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3283200"
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming-cool >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "900000000"
+
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile extreme >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" = "schedutil"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3321600"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "660000000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile balanced >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3532800"
@@ -158,6 +269,40 @@ test "$(cat "${TMP}/sys/class/power_supply/qcom-battmgr-bat/charge_control_start
 test "$(cat "${TMP}/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold")" = "100"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"ntsync_present": true'
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"max_map_count": "2147483642"'
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"kde_profile": "performance"'
+
+# 3. Game Mode outer gamescope / mangohud / webhelper guards & steamos-session-select
+out="$(env -u OPD_GAMEMODE_SESSION OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" GAMESCOPE_WAYLAND_DISPLAY=gamescope-0 "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
+grep -q '^IN_OUTER_GAMESCOPE=1$' <<<"$out"
+grep -q '^DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' <<<"$out"
+! grep -q '^EXEC: .*gamescope ' <<<"$out"
+
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
+grep -q '^IN_OUTER_GAMESCOPE=1$' <<<"$out"
+grep -q '^DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' <<<"$out"
+grep -q '^MANGOHUD=$' <<<"$out"
+! grep -q '^EXEC: .*gamescope ' <<<"$out"
+! grep -q '^EXEC: .*mangohud ' <<<"$out"
+
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY -u OPD_GAMEMODE_SESSION OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
+grep -q '^IN_OUTER_GAMESCOPE=0$' <<<"$out"
+grep -q '^DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' <<<"$out"
+grep -q '^MANGOHUD=1$' <<<"$out"
+grep -q 'gamescope -W 3392 -H 2400 -w 1696 -h 1200 -f -F sgsr -- ' <<<"$out"
+
+GM_TMP="${TMP}/gm"
+mkdir -p "${GM_TMP}"
+sleep 15 &
+dummy_pid=$!
+printf '%s\n' "${dummy_pid}" > "${GM_TMP}/steam-wrapper.pid"
+OPD_GAMEMODE_STATE_DIR="${GM_TMP}" OPD_SESSION_SELECT_NO_STEAM_SHUTDOWN=1 "${SESSION_SELECT}" desktop
+wait "${dummy_pid}" 2>/dev/null || true
+test -f "${GM_TMP}/exit.flag"
+! kill -0 "${dummy_pid}" 2>/dev/null
+rc=0
+"${SESSION_SELECT}" bogus 2>/dev/null || rc=$?
+test "${rc}" -eq 2
 
 # Live read-only smoke test on real /sys
 python3 "${OPD_POWER}" status >/dev/null
