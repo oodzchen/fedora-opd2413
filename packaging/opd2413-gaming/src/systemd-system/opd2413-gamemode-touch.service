@@ -1,0 +1,16 @@
+[Unit]
+Description=OPD2413 Game Mode Touch Edge-Swipe Reader
+Requires=opd2413-gamemode-touch.socket
+After=opd2413-gamemode-touch.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/opd2413/opd-gamemode-touchd
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Passive touchscreen edge-swipe daemon for OPD2413 Game Mode.
+
+Activated on demand by systemd socket (/run/opd2413-gamemode-touch.sock).
+Reads NVTCapacitiveTouchScreen strictly O_RDONLY (never EVIOCGRAB) and only
+accepts peers with OPD_GAMEMODE_SESSION=1 while a gamescope process owned by
+that UID is alive. Exits immediately when the Game Mode client disconnects.
+"""
+
+import argparse
+import errno
+import fcntl
+import glob
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+EV_SYN = 0x00
+EV_ABS = 0x03
+SYN_REPORT = 0x00
+
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+
+EVIOCGABS_BASE = 0x80184540
+EVENT_STRUCT = struct.Struct("<qqHHi")  # LP64 aarch64 struct input_event (24 bytes)
+
+RUNNING = True
+
+
+def _stop(_sig, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+class EdgeSwipeDetector:
+    """ArmadaOS 0033 + 0039 edge-swipe state machine for Linux MT Protocol B."""
+
+    def __init__(
+        self,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        edge_zone=0.07,
+        travel=0.08,
+        grace_s=0.10,
+        enable_left=False,
+    ):
+        self.min_x = float(min_x)
+        self.max_x = float(max_x)
+        self.min_y = float(min_y)
+        self.max_y = float(max_y)
+        self.width = max(1.0, self.max_x - self.min_x)
+        self.edge_zone = float(edge_zone)
+        self.travel = float(travel)
+        self.grace_s = float(grace_s)
+        self.enable_left = bool(enable_left)
+
+        self.current_slot = 0
+        self.active_slots = {}  # slot -> {"tid": int, "x": float|None, "y": float|None, "started": bool}
+        self.swipes = {}  # slot -> {"side": int, "start_x": float, "start_y": float, "done": bool}
+        self.pending_side = 0
+        self.grace_deadline = None
+
+    def feed(self, ev_type, code, value, now):
+        if ev_type == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.current_slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if value < 0:
+                    self.active_slots.pop(self.current_slot, None)
+                    self.swipes.pop(self.current_slot, None)
+                else:
+                    self.active_slots[self.current_slot] = {
+                        "tid": value,
+                        "x": None,
+                        "y": None,
+                        "started": False,
+                    }
+                    self.swipes.pop(self.current_slot, None)
+                    self.grace_deadline = None
+            elif code == ABS_MT_POSITION_X:
+                st = self.active_slots.get(self.current_slot)
+                if st is not None:
+                    st["x"] = float(value)
+            elif code == ABS_MT_POSITION_Y:
+                st = self.active_slots.get(self.current_slot)
+                if st is not None:
+                    st["y"] = float(value)
+        elif ev_type == EV_SYN and code == SYN_REPORT:
+            self._on_syn(now)
+
+    def _on_syn(self, now):
+        zone = self.width * self.edge_zone
+        req_travel = self.width * self.travel
+
+        for slot, st in self.active_slots.items():
+            x = st["x"]
+            y = st["y"]
+            if x is None or y is None:
+                continue
+
+            if not st["started"]:
+                st["started"] = True
+                self.grace_deadline = None
+                side = 0
+                if x >= self.max_x - zone:
+                    side = 1
+                elif self.enable_left and x <= self.min_x + zone:
+                    side = -1
+                if side != 0:
+                    self.swipes[slot] = {
+                        "side": side,
+                        "start_x": x,
+                        "start_y": y,
+                        "done": False,
+                    }
+
+            sw = self.swipes.get(slot)
+            if sw is not None and not sw["done"]:
+                inward = (x - sw["start_x"]) * (-sw["side"])
+                across = abs(y - sw["start_y"])
+                if inward >= req_travel:
+                    sw["done"] = True
+                    if inward > across * 2.0 and self.pending_side == 0:
+                        self.pending_side = sw["side"]
+
+        if self.pending_side != 0:
+            if not self.active_slots:
+                if self.grace_deadline is None:
+                    self.grace_deadline = now + self.grace_s
+            else:
+                self.grace_deadline = None
+
+    def next_timeout(self, now, default=0.5):
+        if self.grace_deadline is None:
+            return default
+        return max(0.0, min(default, self.grace_deadline - now))
+
+    def poll(self, now):
+        if (
+            self.pending_side != 0
+            and not self.active_slots
+            and self.grace_deadline is not None
+            and now >= self.grace_deadline
+        ):
+            side = self.pending_side
+            self.pending_side = 0
+            self.grace_deadline = None
+            return "right_edge" if side > 0 else "left_edge"
+        return None
+
+
+def _run_self_test():
+    def send_frame(det, events, t):
+        for et, ec, ev in events:
+            det.feed(et, ec, ev, t)
+        det.feed(EV_SYN, SYN_REPORT, 0, t)
+
+    # 1. Right-edge inward horizontal swipe -> fires once after lift + 100ms grace
+    d = EdgeSwipeDetector(0, 3391, 0, 2399)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 1), (EV_ABS, ABS_MT_POSITION_X, 3350), (EV_ABS, ABS_MT_POSITION_Y, 1000)], 1.00)
+    send_frame(d, [(EV_ABS, ABS_MT_POSITION_X, 3000), (EV_ABS, ABS_MT_POSITION_Y, 1020)], 1.05)
+    assert d.poll(1.06) is None, "must not fire while finger down"
+    send_frame(d, [(EV_ABS, ABS_MT_TRACKING_ID, -1)], 1.10)
+    assert d.poll(1.15) is None, "must wait for 100ms grace"
+    assert d.poll(1.21) == "right_edge", "expected right_edge after grace"
+    assert d.poll(1.50) is None, "must fire only once"
+
+    # 2. Mid-screen swipe -> never fires
+    d = EdgeSwipeDetector(0, 3391, 0, 2399)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 2), (EV_ABS, ABS_MT_POSITION_X, 2500), (EV_ABS, ABS_MT_POSITION_Y, 1000)], 2.00)
+    send_frame(d, [(EV_ABS, ABS_MT_POSITION_X, 2000), (EV_ABS, ABS_MT_POSITION_Y, 1000)], 2.05)
+    send_frame(d, [(EV_ABS, ABS_MT_TRACKING_ID, -1)], 2.10)
+    assert d.poll(2.30) is None, "mid-screen swipe must not fire"
+
+    # 3. Right-edge vertical scroll -> never fires
+    d = EdgeSwipeDetector(0, 3391, 0, 2399)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 3), (EV_ABS, ABS_MT_POSITION_X, 3350), (EV_ABS, ABS_MT_POSITION_Y, 500)], 3.00)
+    send_frame(d, [(EV_ABS, ABS_MT_POSITION_X, 3050), (EV_ABS, ABS_MT_POSITION_Y, 1100)], 3.05)
+    send_frame(d, [(EV_ABS, ABS_MT_TRACKING_ID, -1)], 3.10)
+    assert d.poll(3.30) is None, "vertical scroll must not fire"
+
+    # 4. Multi-touch: waits until last finger lifts + grace
+    d = EdgeSwipeDetector(0, 3391, 0, 2399)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 4), (EV_ABS, ABS_MT_POSITION_X, 3360), (EV_ABS, ABS_MT_POSITION_Y, 900)], 4.00)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 1), (EV_ABS, ABS_MT_TRACKING_ID, 5), (EV_ABS, ABS_MT_POSITION_X, 1200), (EV_ABS, ABS_MT_POSITION_Y, 900)], 4.01)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_POSITION_X, 3000), (EV_ABS, ABS_MT_POSITION_Y, 910)], 4.05)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1)], 4.08)
+    assert d.poll(4.50) is None, "must wait for slot 1 to lift"
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 1), (EV_ABS, ABS_MT_TRACKING_ID, -1)], 4.60)
+    assert d.poll(4.65) is None, "must wait for grace after slot 1 lifts"
+    assert d.poll(4.71) == "right_edge", "expected right_edge after all fingers lift"
+
+    # 5. Short jitter (< 8% travel) -> never fires
+    d = EdgeSwipeDetector(0, 3391, 0, 2399)
+    send_frame(d, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 6), (EV_ABS, ABS_MT_POSITION_X, 3350), (EV_ABS, ABS_MT_POSITION_Y, 1000)], 5.00)
+    send_frame(d, [(EV_ABS, ABS_MT_POSITION_X, 3250), (EV_ABS, ABS_MT_POSITION_Y, 1000)], 5.05)
+    send_frame(d, [(EV_ABS, ABS_MT_TRACKING_ID, -1)], 5.10)
+    assert d.poll(5.30) is None, "short jitter must not fire"
+
+    print("PASS: opd-gamemode-touchd EdgeSwipeDetector self-test (5/5)")
+    return 0
+
+
+def _proc_has_gamemode_env(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            entries = fh.read().split(b"\0")
+        return b"OPD_GAMEMODE_SESSION=1" in entries
+    except OSError:
+        return False
+
+
+def _uid_has_gamescope(uid):
+    for comm_path in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            with open(comm_path, "r", encoding="utf-8", errors="ignore") as fh:
+                comm = fh.read().strip()
+            if comm not in ("gamescope", "gamescope-wl"):
+                continue
+            status_path = os.path.join(os.path.dirname(comm_path), "status")
+            with open(status_path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and int(parts[1]) == uid:
+                            return True
+                        break
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _authorize_peer(conn):
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        peer_pid, peer_uid, _peer_gid = struct.unpack("3i", cred)
+    except OSError as exc:
+        print(f"opd-gamemode-touchd: SO_PEERCRED failed: {exc}", file=sys.stderr)
+        return False
+
+    if not _proc_has_gamemode_env(peer_pid):
+        print(
+            f"opd-gamemode-touchd: rejected peer pid={peer_pid} uid={peer_uid} (missing OPD_GAMEMODE_SESSION=1)",
+            file=sys.stderr,
+        )
+        return False
+    if not _uid_has_gamescope(peer_uid):
+        print(
+            f"opd-gamemode-touchd: rejected peer pid={peer_pid} uid={peer_uid} (no live gamescope for uid)",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _query_abs_bounds(fd, code):
+    buf = bytearray(24)
+    fcntl.ioctl(fd, EVIOCGABS_BASE + code, buf)
+    _val, mn, mx, _fuzz, _flat, _res = struct.unpack("6i", buf)
+    return mn, mx
+
+
+def _open_touchscreen(target_name="NVTCapacitiveTouchScreen"):
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(name_path, "r", encoding="utf-8", errors="ignore") as fh:
+                name = fh.read().strip()
+        except OSError:
+            continue
+        if name != target_name:
+            continue
+        ev_name = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+        dev_path = f"/dev/input/{ev_name}"
+        try:
+            fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+            min_x, max_x = _query_abs_bounds(fd, ABS_MT_POSITION_X)
+            min_y, max_y = _query_abs_bounds(fd, ABS_MT_POSITION_Y)
+            return fd, dev_path, (min_x, max_x, min_y, max_y)
+        except OSError as exc:
+            print(f"opd-gamemode-touchd: failed opening {dev_path}: {exc}", file=sys.stderr)
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+    return None, None, None
+
+
+def _get_listen_socket(sock_path):
+    listen_fds = int(os.environ.get("LISTEN_FDS", "0") or "0")
+    listen_pid = int(os.environ.get("LISTEN_PID", "0") or "0")
+    if listen_fds >= 1 and (listen_pid == 0 or listen_pid == os.getpid()):
+        srv = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.setblocking(False)
+        return srv, False
+
+    if os.path.exists(sock_path):
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(4)
+    srv.setblocking(False)
+    return srv, True
+
+
+def _serve_client(conn):
+    touch_fd, dev_path, bounds = _open_touchscreen()
+    detector = None
+    if touch_fd is not None and bounds is not None:
+        min_x, max_x, min_y, max_y = bounds
+        detector = EdgeSwipeDetector(min_x, max_x, min_y, max_y)
+        print(
+            f"opd-gamemode-touchd: watching {dev_path} ({min_x}..{max_x} x {min_y}..{max_y})",
+            file=sys.stderr,
+        )
+    else:
+        print("opd-gamemode-touchd: touchscreen not found; waiting for device", file=sys.stderr)
+
+    raw_buf = b""
+    last_rescan = time.monotonic()
+    try:
+        conn.setblocking(False)
+        while RUNNING:
+            now = time.monotonic()
+            if touch_fd is None and now - last_rescan >= 2.0:
+                last_rescan = now
+                touch_fd, dev_path, bounds = _open_touchscreen()
+                if touch_fd is not None and bounds is not None:
+                    min_x, max_x, min_y, max_y = bounds
+                    detector = EdgeSwipeDetector(min_x, max_x, min_y, max_y)
+                    raw_buf = b""
+                    print(
+                        f"opd-gamemode-touchd: watching {dev_path} ({min_x}..{max_x} x {min_y}..{max_y})",
+                        file=sys.stderr,
+                    )
+
+            fds = [conn]
+            if touch_fd is not None:
+                fds.append(touch_fd)
+            timeout = detector.next_timeout(now, 0.5) if detector is not None else 0.5
+
+            try:
+                readable, _, _ = select.select(fds, [], [], timeout)
+            except (InterruptedError, OSError):
+                continue
+
+            if conn in readable:
+                try:
+                    data = conn.recv(64)
+                except BlockingIOError:
+                    data = b"x"
+                except OSError:
+                    data = b""
+                if not data:
+                    print("opd-gamemode-touchd: client disconnected; exiting", file=sys.stderr)
+                    return
+
+            if touch_fd is not None and touch_fd in readable:
+                while True:
+                    try:
+                        chunk = os.read(touch_fd, EVENT_STRUCT.size * 64)
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            break
+                        print(f"opd-gamemode-touchd: device read error ({exc}); rescanning", file=sys.stderr)
+                        try:
+                            os.close(touch_fd)
+                        except OSError:
+                            pass
+                        touch_fd = None
+                        detector = None
+                        raw_buf = b""
+                        break
+                    if not chunk:
+                        break
+                    raw_buf += chunk
+                    ev_now = time.monotonic()
+                    usable = (len(raw_buf) // EVENT_STRUCT.size) * EVENT_STRUCT.size
+                    for off in range(0, usable, EVENT_STRUCT.size):
+                        _sec, _usec, ev_type, code, value = EVENT_STRUCT.unpack_from(raw_buf, off)
+                        if detector is not None:
+                            detector.feed(ev_type, code, value, ev_now)
+                    raw_buf = raw_buf[usable:]
+
+            if detector is not None:
+                fired = detector.poll(time.monotonic())
+                if fired:
+                    try:
+                        conn.sendall((fired + "\n").encode("ascii"))
+                    except OSError:
+                        return
+    finally:
+        if touch_fd is not None:
+            try:
+                os.close(touch_fd)
+            except OSError:
+                pass
+
+
+def run_server(sock_path):
+    srv, should_unlink = _get_listen_socket(sock_path)
+    try:
+        while RUNNING:
+            try:
+                readable, _, _ = select.select([srv], [], [], 2.0)
+            except (InterruptedError, OSError):
+                continue
+            if not readable:
+                return 0
+            try:
+                conn, _addr = srv.accept()
+            except OSError:
+                continue
+            if not _authorize_peer(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                _serve_client(conn)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            return 0
+        return 0
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if should_unlink:
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="OPD2413 Game Mode touch edge-swipe daemon")
+    parser.add_argument("--self-test", action="store_true", help="Run offline gesture detector tests")
+    parser.add_argument(
+        "--socket",
+        default="/run/opd2413-gamemode-touch.sock",
+        help="Unix socket path when not started via systemd socket activation",
+    )
+    args = parser.parse_args()
+
+    if args.self_test:
+        return _run_self_test()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, _stop)
+    return run_server(args.socket)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

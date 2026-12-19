@@ -1,0 +1,10 @@
+[Unit]
+Description=OPD2413 Game Mode Touch Edge-Swipe Socket
+
+[Socket]
+ListenStream=/run/opd2413-gamemode-touch.sock
+SocketMode=0666
+Accept=no
+
+[Install]
+WantedBy=sockets.target

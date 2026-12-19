@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""Game Mode Wayland global hotkey bridge for OPD2413.
+"""Game Mode Wayland global hotkey, audio feedback, and edge-swipe bridge for OPD2413.
 
 Registers keyboard media/brightness/mute shortcuts directly against Gamescope's
 `gamescope_action_binding_manager` v1 global protocol so hotkeys work across both
 Steam GamepadUI and fullscreen games without touching /dev/input permissions.
-VolumeUp/VolumeDown are deliberately left to Steam (STEAM_ENABLE_VOLUME_HANDLER=1).
+VolumeUp/VolumeDown remain owned by Steam (STEAM_ENABLE_VOLUME_HANDLER=1); this
+bridge observes sink volume changes via `pactl subscribe` to play the SteamOS
+volume feedback chime and auto-unmute when raising volume from mute.
+It also connects to the socket-activated `opd-gamemode-touchd` service to open
+Steam's Quick Access Menu (Ctrl+2 via XSendEvent) on right-edge inward swipes.
 """
 
 import argparse
+import ctypes
 import os
+import re
 import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import wave
 
 XKB_KEY_XF86MonBrightnessUp = 0x1008FF02
 XKB_KEY_XF86MonBrightnessDown = 0x1008FF03
@@ -26,12 +35,34 @@ XKB_KEY_XF86AudioNext = 0x1008FF17
 XKB_KEY_XF86AudioPause = 0x1008FF31
 XKB_KEY_XF86AudioMicMute = 0x1008FFB2
 
+XK_Control_L = 0xFFE3
+XK_1 = 0x0031
+XK_2 = 0x0032
+CONTROL_MASK = 1 << 2
+KEY_PRESS = 2
+KEY_RELEASE = 3
+KEY_PRESS_MASK = 1 << 0
+KEY_RELEASE_MASK = 1 << 1
+
 RUNNING = True
+_CHIME_LOCK = threading.Lock()
+_LAST_CHIME_TS = 0.0
+_CHIME_PROCS = []
+_MAX_CONCURRENT_CHIMES = 4
+_PADDED_CACHE = {}
 
 
 def _stop(_sig, _frame):
     global RUNNING
     RUNNING = False
+
+
+def _c_env():
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env["LANGUAGE"] = "C"
+    return env
 
 
 def _run_cmd(args, timeout=2.0):
@@ -43,6 +74,7 @@ def _run_cmd(args, timeout=2.0):
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
+            env=_c_env(),
             check=False,
         )
         return res.returncode, res.stdout
@@ -50,12 +82,316 @@ def _run_cmd(args, timeout=2.0):
         return 127, ""
 
 
-def handle_mute():
-    rc, _ = _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+def _mute_state_path():
+    state_dir = os.environ.get("OPD_GAMEMODE_STATE_DIR", "").strip()
+    if state_dir:
+        return os.path.join(state_dir, "mute-volume")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip() or "/tmp"
+    return os.path.join(runtime_dir, "opd-gamemode-mute-volume")
+
+
+def _load_saved_volume():
+    path = _mute_state_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            val = float(fh.read().strip())
+        if val != val:  # NaN check
+            return None
+        return max(0.05, min(1.0, val))
+    except (OSError, ValueError):
+        return None
+
+
+def _save_volume(vol):
+    path = _mute_state_path()
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{max(0.05, min(1.0, vol)):.4f}\n")
+    except OSError:
+        pass
+
+
+def _clear_saved_volume():
+    path = _mute_state_path()
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _get_sink_volume_mute():
+    rc, out = _run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    if rc == 0 and out:
+        m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", out)
+        if m:
+            vol = float(m.group(1))
+            muted = "[MUTED]" in out
+            return vol, muted
+
+    vol = None
+    muted = None
+    rc_v, out_v = _run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+    if rc_v == 0 and out_v:
+        m = re.search(r"(\d+)%", out_v)
+        if m:
+            vol = int(m.group(1)) / 100.0
+    rc_m, out_m = _run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
+    if rc_m == 0 and out_m:
+        if "yes" in out_m.lower():
+            muted = True
+        elif "no" in out_m.lower():
+            muted = False
+    return vol, muted
+
+
+def _set_sink_volume(vol):
+    vol = max(0.0, min(1.0, float(vol)))
+    rc, _ = _run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{vol:.4f}"])
     if rc == 0:
         return True
-    rc, _ = _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+    pct = int(round(vol * 100))
+    rc, _ = _run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"])
     return rc == 0
+
+
+def _set_sink_mute(mute):
+    rc, _ = _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if mute else "0"])
+    if rc == 0:
+        return True
+    rc, _ = _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if mute else "0"])
+    return rc == 0
+
+
+def _find_volume_sound():
+    override = os.environ.get("OPD_VOLUME_SOUND", "").strip()
+    if override:
+        if override in ("0", "none", "off"):
+            return None
+        if os.path.isfile(override) and os.access(override, os.R_OK):
+            return override
+        return None
+    home = os.environ.get("HOME", "")
+    candidates = []
+    if home:
+        candidates.append(
+            os.path.join(home, ".local/share/Steam/steamui/sounds/deck_ui_volume.wav")
+        )
+    candidates.extend(
+        [
+            "/usr/share/sounds/ocean/stereo/audio-volume-change.oga",
+            "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",
+        ]
+    )
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            return path
+    return None
+
+
+def _chime_cache_dir():
+    state_dir = os.environ.get("OPD_GAMEMODE_STATE_DIR", "").strip()
+    if state_dir:
+        return state_dir
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return runtime_dir
+    return "/tmp"
+
+
+def _prepare_chime_sound(sound):
+    raw_pad = os.environ.get("OPD_VOLUME_WAKE_PAD_MS", "60").strip()
+    try:
+        pad_ms = int(raw_pad)
+    except ValueError:
+        pad_ms = 60
+    if pad_ms <= 0 or not sound.lower().endswith(".wav"):
+        return sound
+
+    try:
+        st = os.stat(sound)
+    except OSError:
+        return sound
+
+    cache_key = (sound, st.st_mtime_ns, st.st_size, pad_ms)
+    with _CHIME_LOCK:
+        cached = _PADDED_CACHE.get(cache_key)
+        if cached and os.path.isfile(cached):
+            return cached
+
+    try:
+        with wave.open(sound, "rb") as src:
+            params = src.getparams()
+            if (
+                params.comptype != "NONE"
+                or params.nframes <= 0
+                or params.framerate <= 0
+                or params.nchannels <= 0
+                or params.sampwidth <= 0
+            ):
+                return sound
+            pcm = src.readframes(params.nframes)
+    except (OSError, wave.Error, EOFError):
+        return sound
+
+    pad_frames = round(params.framerate * pad_ms / 1000.0)
+    if pad_frames <= 0:
+        return sound
+    silence = b"\x00" * (pad_frames * params.nchannels * params.sampwidth)
+
+    out_dir = _chime_cache_dir()
+    out_path = os.path.join(out_dir, f"volume-chime-pad{pad_ms}.wav")
+    tmp_path = None
+    try:
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".volume-chime-", suffix=".wav", dir=out_dir)
+        os.close(fd)
+        with wave.open(tmp_path, "wb") as dst:
+            dst.setnchannels(params.nchannels)
+            dst.setsampwidth(params.sampwidth)
+            dst.setframerate(params.framerate)
+            dst.writeframes(silence)
+            dst.writeframes(pcm)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    except (OSError, wave.Error):
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return sound
+
+    with _CHIME_LOCK:
+        _PADDED_CACHE[cache_key] = out_path
+    return out_path
+
+
+def _prune_chimes_locked():
+    alive = []
+    for proc in _CHIME_PROCS:
+        try:
+            if proc.poll() is None:
+                alive.append(proc)
+        except OSError:
+            pass
+    while len(alive) >= _MAX_CONCURRENT_CHIMES:
+        oldest = alive.pop(0)
+        try:
+            oldest.terminate()
+            try:
+                oldest.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                oldest.kill()
+        except OSError:
+            pass
+    _CHIME_PROCS[:] = alive
+
+
+def play_volume_chime(force=False):
+    global _LAST_CHIME_TS
+    sound = _find_volume_sound()
+    if not sound:
+        return False
+    play_path = _prepare_chime_sound(sound)
+    now = time.monotonic()
+    with _CHIME_LOCK:
+        if not force and now - _LAST_CHIME_TS < 0.07:
+            return True
+        _prune_chimes_locked()
+        # Use media-role=Game (not Notification) so WirePlumber does not mute
+        # volume feedback chimes under desktop Do-Not-Disturb / muted-notif state.
+        for cmd in (
+            ["pw-play", "--media-role=Game", "--latency=20ms", "--volume=1.0", play_path],
+            ["paplay", "--latency-msec=20", "--stream-name=opd-volume-chime", play_path],
+        ):
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                _LAST_CHIME_TS = now
+                _CHIME_PROCS.append(proc)
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def _cleanup_chime():
+    with _CHIME_LOCK:
+        procs = list(_CHIME_PROCS)
+        _CHIME_PROCS.clear()
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except OSError:
+            pass
+
+
+def _wait_chimes_for_test():
+    with _CHIME_LOCK:
+        procs = list(_CHIME_PROCS)
+        _CHIME_PROCS.clear()
+    for proc in procs:
+        try:
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def handle_mute():
+    vol, muted = _get_sink_volume_mute()
+    if vol is None and muted is None:
+        rc, _ = _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        if rc == 0:
+            return True
+        rc, _ = _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        return rc == 0
+
+    if muted or (vol is not None and vol <= 0.005):
+        restore = _load_saved_volume()
+        if restore is None:
+            restore = 0.35
+        ok_m = _set_sink_mute(False)
+        ok_v = _set_sink_volume(restore)
+        _clear_saved_volume()
+        if ok_m or ok_v:
+            play_volume_chime()
+        return ok_m or ok_v
+
+    _save_volume(vol)
+    # Drive volume to 0.0 before muting so Steam's VolumePopin shows its native
+    # muted speaker icon (AudioVolumeIcon renders muted when flVolume == 0).
+    ok_v = _set_sink_volume(0.0)
+    ok_m = _set_sink_mute(True)
+    return ok_v or ok_m
+
+
+def _restore_muted_volume_on_exit():
+    saved = _load_saved_volume()
+    if saved is None:
+        return
+    vol, muted = _get_sink_volume_mute()
+    if muted and vol is not None and vol <= 0.005:
+        _set_sink_volume(saved)
+        _set_sink_mute(True)
+    _clear_saved_volume()
 
 
 def handle_micmute():
@@ -181,6 +517,297 @@ def handle_mpris(method):
     return ok
 
 
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+        ("_pad", ctypes.c_char * 96),  # total sizeof(XEvent) == 192 on LP64
+    ]
+
+
+def _find_steam_window(x11, dpy, root):
+    steam_atom = x11.XInternAtom(dpy, b"STEAM_GAME", 1)
+    if not steam_atom:
+        return 0
+    r_ret = ctypes.c_ulong()
+    p_ret = ctypes.c_ulong()
+    kids = ctypes.POINTER(ctypes.c_ulong)()
+    nkids = ctypes.c_uint()
+    if not x11.XQueryTree(
+        dpy, root, ctypes.byref(r_ret), ctypes.byref(p_ret), ctypes.byref(kids), ctypes.byref(nkids)
+    ):
+        return 0
+    target = 0
+    try:
+        for i in range(nkids.value):
+            win = kids[i]
+            actual_type = ctypes.c_ulong()
+            actual_fmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bytes_after = ctypes.c_ulong()
+            prop_ptr = ctypes.c_void_p()
+            rc = x11.XGetWindowProperty(
+                dpy,
+                win,
+                steam_atom,
+                0,
+                1,
+                0,
+                6,  # XA_CARDINAL
+                ctypes.byref(actual_type),
+                ctypes.byref(actual_fmt),
+                ctypes.byref(nitems),
+                ctypes.byref(bytes_after),
+                ctypes.byref(prop_ptr),
+            )
+            if rc == 0 and prop_ptr.value:
+                try:
+                    if actual_fmt.value == 32 and nitems.value >= 1:
+                        val = ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong))[0]
+                        if val == 769:
+                            target = win
+                            break
+                finally:
+                    x11.XFree(prop_ptr)
+    finally:
+        if kids:
+            x11.XFree(kids)
+    return target
+
+
+def trigger_steam_qam(qam=True):
+    display_name = os.environ.get("DISPLAY", "")
+    if not display_name:
+        return False
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError as exc:
+        print(f"opd-gamemode-hotkeys: libX11 unavailable: {exc}", file=sys.stderr)
+        return False
+
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XGetInputFocus.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XKeysymToKeycode.restype = ctypes.c_uint
+    x11.XSendEvent.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_long,
+        ctypes.POINTER(_XKeyEvent),
+    ]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_long,
+        ctypes.c_long,
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XFree.argtypes = [ctypes.c_void_p]
+
+    dpy = x11.XOpenDisplay(display_name.encode("utf-8"))
+    if not dpy:
+        print(f"opd-gamemode-hotkeys: failed to open DISPLAY={display_name}", file=sys.stderr)
+        return False
+
+    try:
+        root = x11.XDefaultRootWindow(dpy)
+        focus = ctypes.c_ulong(0)
+        revert = ctypes.c_int(0)
+        x11.XGetInputFocus(dpy, ctypes.byref(focus), ctypes.byref(revert))
+        win = focus.value
+        if win in (0, 1, root):
+            win = _find_steam_window(x11, dpy, root)
+        if not win:
+            print("opd-gamemode-hotkeys: edge swipe -> no Steam window found", file=sys.stderr)
+            return False
+
+        ctrl_kc = x11.XKeysymToKeycode(dpy, XK_Control_L)
+        digit_kc = x11.XKeysymToKeycode(dpy, XK_2 if qam else XK_1)
+        if not ctrl_kc or not digit_kc:
+            print("opd-gamemode-hotkeys: missing Ctrl/digit keycodes", file=sys.stderr)
+            return False
+
+        def _send(kc, press, state):
+            ev = _XKeyEvent()
+            ev.type = KEY_PRESS if press else KEY_RELEASE
+            ev.send_event = 1
+            ev.display = dpy
+            ev.window = win
+            ev.root = root
+            ev.subwindow = 0
+            ev.time = 0
+            ev.state = state
+            ev.keycode = kc
+            ev.same_screen = 1
+            mask = KEY_PRESS_MASK if press else KEY_RELEASE_MASK
+            x11.XSendEvent(dpy, win, 0, mask, ctypes.byref(ev))
+
+        _send(ctrl_kc, True, 0)
+        _send(digit_kc, True, CONTROL_MASK)
+        _send(digit_kc, False, CONTROL_MASK)
+        _send(ctrl_kc, False, CONTROL_MASK)
+        x11.XFlush(dpy)
+        label = "QAM" if qam else "MainMenu"
+        print(f"opd-gamemode-hotkeys: edge swipe -> Steam {label} (win={hex(win)})", file=sys.stderr)
+        return True
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+class VolumeFeedbackMonitor:
+    """Watches PipeWire/PulseAudio sink changes via `pactl subscribe`."""
+
+    def __init__(self):
+        self._proc = None
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="opd-vol-watch", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def _run(self):
+        while RUNNING:
+            last_vol, _last_muted = _get_sink_volume_mute()
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    env=_c_env(),
+                )
+                self._proc = proc
+            except OSError as exc:
+                print(
+                    f"opd-gamemode-hotkeys: volume monitor pactl failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+
+            vol_str = f"{last_vol:.2f}" if last_vol is not None else "unknown"
+            print(
+                f"opd-gamemode-hotkeys: volume monitor connected (vol={vol_str})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not RUNNING:
+                        break
+                    if "Event 'change' on sink" not in line:
+                        continue
+                    vol, muted = _get_sink_volume_mute()
+                    if muted and vol is not None and vol > 0.005:
+                        _set_sink_mute(False)
+                        _clear_saved_volume()
+                        muted = False
+                    if (
+                        vol is not None
+                        and not muted
+                        and vol > 0.005
+                        and last_vol is not None
+                        and abs(vol - last_vol) >= 0.005
+                    ):
+                        play_volume_chime()
+                        print(
+                            f"opd-gamemode-hotkeys: volume chime {last_vol:.2f}->{vol:.2f}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    if vol is not None:
+                        last_vol = vol
+            except (OSError, ValueError) as exc:
+                print(
+                    f"opd-gamemode-hotkeys: volume monitor read error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            finally:
+                rc = proc.poll()
+                if rc is None:
+                    try:
+                        proc.terminate()
+                        rc = proc.wait(timeout=0.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        rc = proc.poll()
+                if self._proc is proc:
+                    self._proc = None
+
+            if not RUNNING:
+                break
+            print(
+                f"opd-gamemode-hotkeys: volume monitor exited (rc={rc}); reconnecting",
+                file=sys.stderr,
+                flush=True,
+            )
+            for _ in range(5):
+                if not RUNNING:
+                    break
+                time.sleep(0.1)
+
+
 ACTIONS = {
     "mute": handle_mute,
     "micmute": handle_micmute,
@@ -189,6 +816,8 @@ ACTIONS = {
     "media_play_pause": lambda: handle_mpris("PlayPause"),
     "media_prev": lambda: handle_mpris("Previous"),
     "media_next": lambda: handle_mpris("Next"),
+    "volume_chime": lambda: play_volume_chime(force=True),
+    "qam": lambda: trigger_steam_qam(qam=True),
 }
 
 
@@ -225,14 +854,26 @@ def _connect_wayland_socket():
     return None
 
 
-def _parse_frames(sock, buf):
-    r, _, _ = select.select([sock], [], [], 0.5)
-    if not r:
-        return buf, [], False
-    chunk = sock.recv(4096)
-    if not chunk:
-        return buf, [], True
-    buf += chunk
+def _connect_touch_socket():
+    sock_path = os.environ.get("OPD_TOUCH_SOCK", "/run/opd2413-gamemode-touch.sock").strip()
+    if not sock_path or sock_path in ("0", "none", "off"):
+        return None
+    if not os.path.exists(sock_path):
+        print(f"opd-gamemode-hotkeys: touch socket unavailable ({sock_path})", file=sys.stderr)
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(1.5)
+        s.connect(sock_path)
+        s.setblocking(False)
+        return s
+    except OSError as exc:
+        print(f"opd-gamemode-hotkeys: touch socket connect failed: {exc}", file=sys.stderr)
+        s.close()
+        return None
+
+
+def _parse_wl_buf(buf):
     frames = []
     off = 0
     while off + 8 <= len(buf):
@@ -243,7 +884,7 @@ def _parse_frames(sock, buf):
             break
         frames.append((obj_id, opcode, buf[off + 8 : off + size]))
         off += size
-    return buf[off:], frames, False
+    return buf[off:], frames
 
 
 def run_daemon():
@@ -252,8 +893,14 @@ def run_daemon():
         print(
             "opd-gamemode-hotkeys: gamescope Wayland socket unavailable; exiting",
             file=sys.stderr,
+            flush=True,
         )
         return 0
+
+    vol_mon = VolumeFeedbackMonitor()
+    vol_mon.start()
+    touch_sock = _connect_touch_socket()
+    touch_buf = b""
 
     try:
         # wl_display(1).get_registry(opcode=1, new_id=2) + sync(opcode=0, new_id=3)
@@ -266,9 +913,14 @@ def run_daemon():
         mgr_global = None
         synced = False
         while RUNNING and not synced:
-            buf, frames, eof = _parse_frames(sock, buf)
-            if eof:
+            r, _, _ = select.select([sock], [], [], 0.5)
+            if not r:
+                continue
+            chunk = sock.recv(4096)
+            if not chunk:
                 return 0
+            buf += chunk
+            buf, frames = _parse_wl_buf(buf)
             for obj_id, opcode, body in frames:
                 if obj_id == 1 and opcode == 0 and len(body) >= 12:
                     err_obj, err_code, slen = struct.unpack_from("<III", body, 0)
@@ -276,6 +928,7 @@ def run_daemon():
                     print(
                         f"opd-gamemode-hotkeys: wayland error obj={err_obj} code={err_code}: {msg}",
                         file=sys.stderr,
+                        flush=True,
                     )
                     return 1
                 if obj_id == 2 and opcode == 0 and len(body) >= 8:
@@ -295,6 +948,7 @@ def run_daemon():
             print(
                 "opd-gamemode-hotkeys: gamescope_action_binding_manager unavailable",
                 file=sys.stderr,
+                flush=True,
             )
             return 0
 
@@ -331,8 +985,7 @@ def run_daemon():
         for desc, keysym, fn in bindings:
             bid = next_id
             next_id += 1
-            handlers[bid] = fn
-            # create_action_binding(1), set_description(1), add_keyboard_trigger(2), arm(4)
+            handlers[bid] = (desc, fn)
             out += _wl_msg(4, 1, struct.pack("<I", bid))
             out += _wl_msg(bid, 1, _wl_str(desc))
             out += _wl_msg(bid, 2, struct.pack("<II", 4, keysym))
@@ -342,22 +995,68 @@ def run_daemon():
         sock.sendall(out)
 
         while RUNNING:
-            buf, frames, eof = _parse_frames(sock, buf)
-            if eof:
-                return 0
-            for obj_id, opcode, body in frames:
-                if obj_id == 1 and opcode == 0 and len(body) >= 12:
-                    err_obj, err_code, slen = struct.unpack_from("<III", body, 0)
-                    msg = body[12 : 12 + max(0, slen - 1)].decode("utf-8", "replace")
-                    print(
-                        f"opd-gamemode-hotkeys: wayland error obj={err_obj} code={err_code}: {msg}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if opcode == 0 and obj_id in handlers:
-                    handlers[obj_id]()
+            fds = [sock]
+            if touch_sock is not None:
+                fds.append(touch_sock)
+            try:
+                readable, _, _ = select.select(fds, [], [], 0.5)
+            except (InterruptedError, OSError):
+                continue
+
+            if sock in readable:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return 0
+                buf += chunk
+                buf, frames = _parse_wl_buf(buf)
+                for obj_id, opcode, body in frames:
+                    if obj_id == 1 and opcode == 0 and len(body) >= 12:
+                        err_obj, err_code, slen = struct.unpack_from("<III", body, 0)
+                        msg = body[12 : 12 + max(0, slen - 1)].decode("utf-8", "replace")
+                        print(
+                            f"opd-gamemode-hotkeys: wayland error obj={err_obj} code={err_code}: {msg}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return 1
+                    if opcode == 0 and obj_id in handlers:
+                        desc, fn = handlers[obj_id]
+                        print(f"opd-gamemode-hotkeys: triggered {desc}", file=sys.stderr, flush=True)
+                        fn()
+
+            if touch_sock is not None and touch_sock in readable:
+                try:
+                    tchunk = touch_sock.recv(256)
+                except BlockingIOError:
+                    tchunk = None
+                except OSError:
+                    tchunk = b""
+                if tchunk == b"":
+                    print("opd-gamemode-hotkeys: touch socket closed", file=sys.stderr, flush=True)
+                    try:
+                        touch_sock.close()
+                    except OSError:
+                        pass
+                    touch_sock = None
+                elif tchunk:
+                    touch_buf += tchunk
+                    while b"\n" in touch_buf:
+                        line, touch_buf = touch_buf.split(b"\n", 1)
+                        cmd = line.decode("ascii", "ignore").strip()
+                        if cmd == "right_edge":
+                            trigger_steam_qam(qam=True)
+                        elif cmd == "left_edge":
+                            trigger_steam_qam(qam=False)
         return 0
     finally:
+        if touch_sock is not None:
+            try:
+                touch_sock.close()
+            except OSError:
+                pass
+        vol_mon.stop()
+        _restore_muted_volume_on_exit()
+        _cleanup_chime()
         sock.close()
 
 
@@ -372,6 +1071,7 @@ def main():
 
     if args.test_action:
         ok = ACTIONS[args.test_action]()
+        _wait_chimes_for_test()
         return 0 if ok else 1
 
     signal.signal(signal.SIGTERM, _stop)

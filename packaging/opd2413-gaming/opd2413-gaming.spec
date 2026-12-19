@@ -33,11 +33,14 @@ install -D -m 0755 %{srcdir}/bin/steamos-session-select %{buildroot}%{_bindir}/s
 install -D -m 0755 %{srcdir}/bin/steamos-priv-write %{buildroot}%{_bindir}/steamos-polkit-helpers/steamos-priv-write
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-bt-sync %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-bt-sync
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-hotkeys %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-hotkeys
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-touchd %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-touchd
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-session %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-session
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-steam %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-steam
 install -D -m 0755 %{srcdir}/libexec/opd-session-switch %{buildroot}%{_libexecdir}/opd2413/opd-session-switch
 install -D -m 0644 %{srcdir}/bluetooth/opd2413-main.conf %{buildroot}%{_sysconfdir}/bluetooth/opd2413-main.conf
 install -D -m 0644 %{srcdir}/systemd-system/bluetooth.service.d/90-opd2413-bluetooth.conf %{buildroot}%{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
+install -D -m 0644 %{srcdir}/systemd-system/opd2413-gamemode-touch.socket %{buildroot}%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.socket
+install -D -m 0644 %{srcdir}/systemd-system/opd2413-gamemode-touch.service %{buildroot}%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.service
 install -D -m 0644 %{srcdir}/wayland-sessions/opd2413-gamemode.desktop %{buildroot}%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 install -D -m 0644 %{srcdir}/applications/opd2413-return-to-gamemode.desktop %{buildroot}%{_datadir}/applications/opd2413-return-to-gamemode.desktop
 install -D -m 0644 %{srcdir}/autostart/opd2413-session-switch-clear.desktop %{buildroot}%{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop
@@ -87,7 +90,13 @@ done
 systemctl restart systemd-binfmt.service >/dev/null 2>&1 || :
 systemctl try-restart tuned.service tuned-ppd.service >/dev/null 2>&1 || :
 systemctl daemon-reload >/dev/null 2>&1 || :
+systemctl enable --now opd2413-gamemode-touch.socket >/dev/null 2>&1 || :
 systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
+
+%preun
+if [ "$1" -eq 0 ]; then
+    systemctl disable --now opd2413-gamemode-touch.socket opd2413-gamemode-touch.service >/dev/null 2>&1 || :
+fi
 
 %postun
 systemctl daemon-reload >/dev/null 2>&1 || :
@@ -103,12 +112,15 @@ systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 %dir %{_libexecdir}/opd2413
 %{_libexecdir}/opd2413/opd-gamemode-bt-sync
 %{_libexecdir}/opd2413/opd-gamemode-hotkeys
+%{_libexecdir}/opd2413/opd-gamemode-touchd
 %{_libexecdir}/opd2413/opd-gamemode-session
 %{_libexecdir}/opd2413/opd-gamemode-steam
 %{_libexecdir}/opd2413/opd-session-switch
 %config(noreplace) %{_sysconfdir}/bluetooth/opd2413-main.conf
 %dir %{_prefix}/lib/systemd/system/bluetooth.service.d
 %{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
+%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.socket
+%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.service
 %{_datadir}/wayland-sessions/opd2413-gamemode.desktop
 %{_datadir}/applications/opd2413-return-to-gamemode.desktop
 %{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop

@@ -11,6 +11,7 @@ GAMEMODE_SESSION="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-sess
 GAMEMODE_STEAM="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-steam"
 GAMEMODE_BT_SYNC="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-bt-sync"
 GAMEMODE_HOTKEYS="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys"
+GAMEMODE_TOUCHD="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-touchd"
 PRIV_WRITE="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-priv-write"
 SESSION_SWITCH="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-session-switch"
 TURNIP_INST="${ROOT}/tools/gaming/install-turnip-arm.py"
@@ -605,11 +606,25 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 grep -q '60-opd2413-xbox-hidraw\.rules' "${GAMING_SPEC}"
 grep -q 'opd-gamemode-hotkeys' "${GAMING_SPEC}"
+grep -q 'opd-gamemode-touchd' "${GAMING_SPEC}"
+grep -q 'opd2413-gamemode-touch\.socket' "${GAMING_SPEC}"
+grep -q 'opd2413-gamemode-touch\.service' "${GAMING_SPEC}"
 grep -q 'steamos-priv-write' "${GAMING_SPEC}"
 
-# 7. steamos-priv-write & opd-gamemode-hotkeys offline checks
+TOUCH_SOCK_UNIT="${ROOT}/packaging/opd2413-gaming/src/systemd-system/opd2413-gamemode-touch.socket"
+TOUCH_SVC_UNIT="${ROOT}/packaging/opd2413-gaming/src/systemd-system/opd2413-gamemode-touch.service"
+test -f "${TOUCH_SOCK_UNIT}"
+test -f "${TOUCH_SVC_UNIT}"
+grep -q '^ListenStream=/run/opd2413-gamemode-touch\.sock$' "${TOUCH_SOCK_UNIT}"
+grep -q '^ExecStart=/usr/libexec/opd2413/opd-gamemode-touchd$' "${TOUCH_SVC_UNIT}"
+
+# 7. steamos-priv-write, opd-gamemode-hotkeys, opd-gamemode-steam & opd-gamemode-touchd offline checks
 bash -n "${PRIV_WRITE}"
-python3 -m py_compile "${GAMEMODE_HOTKEYS}"
+bash -n "${GAMEMODE_STEAM}"
+grep -q 'set_steam_xwayland_mode' "${GAMEMODE_STEAM}"
+grep -q 'GAMESCOPE_XWAYLAND_MODE_CONTROL' "${GAMEMODE_STEAM}"
+python3 -m py_compile "${GAMEMODE_HOTKEYS}" "${GAMEMODE_TOUCHD}"
+python3 "${GAMEMODE_TOUCHD}" --self-test | grep -q 'PASS: opd-gamemode-touchd'
 
 for bad_args in \
     "/etc/passwd 100" \
@@ -628,13 +643,37 @@ done
 HK_TMP="${TMP}/hotkeys"
 HK_BIN="${HK_TMP}/bin"
 HK_BL="${HK_TMP}/bl"
-mkdir -p "${HK_BIN}" "${HK_BL}"
+HK_STATE="${HK_TMP}/state"
+mkdir -p "${HK_BIN}" "${HK_BL}" "${HK_STATE}"
 HK_LOG="${HK_TMP}/calls.log"
+HK_PLAY_LOG="${HK_TMP}/play.log"
+HK_SOUND="${HK_TMP}/chime.wav"
 : > "${HK_LOG}"
+: > "${HK_PLAY_LOG}"
+: > "${HK_SOUND}"
+printf '0.50\n' > "${HK_STATE}/vol"
+printf '0\n' > "${HK_STATE}/mute"
 
 cat > "${HK_BIN}/wpctl" <<EOF
 #!/usr/bin/env bash
 echo "wpctl \$*" >> "${HK_LOG}"
+case "\$1 \$2" in
+    "get-volume @DEFAULT_AUDIO_SINK@")
+        v=\$(cat "${HK_STATE}/vol")
+        m=\$(cat "${HK_STATE}/mute")
+        if [[ "\$m" == "1" ]]; then
+            echo "Volume: \${v} [MUTED]"
+        else
+            echo "Volume: \${v}"
+        fi
+        ;;
+    "set-volume @DEFAULT_AUDIO_SINK@")
+        printf '%s\n' "\$3" > "${HK_STATE}/vol"
+        ;;
+    "set-mute @DEFAULT_AUDIO_SINK@")
+        printf '%s\n' "\$3" > "${HK_STATE}/mute"
+        ;;
+esac
 exit 0
 EOF
 cat > "${HK_BIN}/pactl" <<EOF
@@ -642,22 +681,134 @@ cat > "${HK_BIN}/pactl" <<EOF
 echo "pactl \$*" >> "${HK_LOG}"
 exit 0
 EOF
-chmod +x "${HK_BIN}/wpctl" "${HK_BIN}/pactl"
+cat > "${HK_BIN}/pw-play" <<EOF
+#!/usr/bin/env bash
+echo "pw-play \$*" >> "${HK_PLAY_LOG}"
+exit 0
+EOF
+cat > "${HK_BIN}/paplay" <<EOF
+#!/usr/bin/bash
+echo "paplay \$*" >> "${HK_PLAY_LOG}"
+exit 0
+EOF
+chmod +x "${HK_BIN}/wpctl" "${HK_BIN}/pactl" "${HK_BIN}/pw-play" "${HK_BIN}/paplay"
 
-PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action mute
-grep -qx 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle' "${HK_LOG}"
+# Mute from 0.50 unmuted -> saves 0.50, sets vol=0.0, mute=1
+PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" OPD_VOLUME_SOUND="${HK_SOUND}" \
+    python3 "${GAMEMODE_HOTKEYS}" --test-action mute
+test "$(cat "${HK_STATE}/mute")" = "1"
+grep -q '^0\.0000$' "${HK_STATE}/vol"
+grep -q '^0\.5000$' "${HK_STATE}/mute-volume"
+
+# Unmute from 0.00 muted -> mute=0, restores 0.50, plays chime via pw-play
+: > "${HK_PLAY_LOG}"
+PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" OPD_VOLUME_SOUND="${HK_SOUND}" \
+    python3 "${GAMEMODE_HOTKEYS}" --test-action mute
+test "$(cat "${HK_STATE}/mute")" = "0"
+grep -q '^0\.5000$' "${HK_STATE}/vol"
+test ! -e "${HK_STATE}/mute-volume"
+grep -qx "pw-play --media-role=Game --latency=20ms --volume=1.0 ${HK_SOUND}" "${HK_PLAY_LOG}"
+! grep -q -- '--media-role=Notification' "${HK_PLAY_LOG}"
+
+# Real PCM WAV gets 60 ms leading silence wake-up pad; OPD_VOLUME_WAKE_PAD_MS=0 bypasses it
+HK_REAL_WAV="${HK_TMP}/real_chime.wav"
+python3 - "${HK_REAL_WAV}" <<'PYEOF'
+import struct, sys, wave
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(2)
+    w.setsampwidth(2)
+    w.setframerate(44100)
+    frames = b"".join(struct.pack("<hh", 12000, -12000) if i % 2 == 0 else struct.pack("<hh", -12000, 12000) for i in range(441))
+    w.writeframes(frames)
+PYEOF
+
+: > "${HK_PLAY_LOG}"
+PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" OPD_VOLUME_SOUND="${HK_REAL_WAV}" \
+    python3 "${GAMEMODE_HOTKEYS}" --test-action volume_chime
+HK_PAD_WAV="${HK_STATE}/volume-chime-pad60.wav"
+grep -qx "pw-play --media-role=Game --latency=20ms --volume=1.0 ${HK_PAD_WAV}" "${HK_PLAY_LOG}"
+python3 - "${HK_REAL_WAV}" "${HK_PAD_WAV}" <<'PYEOF'
+import sys, wave
+with wave.open(sys.argv[1], "rb") as orig, wave.open(sys.argv[2], "rb") as pad:
+    assert pad.getnchannels() == 2
+    assert pad.getsampwidth() == 2
+    assert pad.getframerate() == 44100
+    expected_pad = round(44100 * 60 / 1000.0)
+    orig_frames = orig.readframes(orig.getnframes())
+    assert pad.getnframes() == expected_pad + orig.getnframes()
+    pad_bytes = pad.readframes(expected_pad)
+    tail_bytes = pad.readframes(orig.getnframes())
+    assert pad_bytes == b"\x00" * (expected_pad * 4)
+    assert tail_bytes == orig_frames
+PYEOF
+
+: > "${HK_PLAY_LOG}"
+PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" OPD_VOLUME_SOUND="${HK_REAL_WAV}" OPD_VOLUME_WAKE_PAD_MS=0 \
+    python3 "${GAMEMODE_HOTKEYS}" --test-action volume_chime
+grep -qx "pw-play --media-role=Game --latency=20ms --volume=1.0 ${HK_REAL_WAV}" "${HK_PLAY_LOG}"
+
+# VolumeFeedbackMonitor triggers Game-role chime under LANGUAGE=zh_CN
+printf '0.50\n' > "${HK_STATE}/vol"
+printf '0\n' > "${HK_STATE}/mute"
+cat > "${HK_BIN}/pactl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == "subscribe" ]]; then
+    echo "pactl-env LC_ALL=\${LC_ALL:-} LANG=\${LANG:-} LANGUAGE=\${LANGUAGE:-}" >> "${HK_LOG}"
+    printf '0.55\n' > "${HK_STATE}/vol"
+    echo "Event 'change' on sink #733"
+    sleep 0.4
+    exit 0
+fi
+echo "pactl \$*" >> "${HK_LOG}"
+exit 0
+EOF
+chmod +x "${HK_BIN}/pactl"
+: > "${HK_LOG}"
+: > "${HK_PLAY_LOG}"
+LANGUAGE=zh_CN LANG=en_DK.UTF-8 PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" OPD_VOLUME_SOUND="${HK_SOUND}" \
+    python3 - "${GAMEMODE_HOTKEYS}" <<'PYEOF'
+import importlib.machinery, importlib.util, sys, time
+loader = importlib.machinery.SourceFileLoader("opd_hk", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+mon = mod.VolumeFeedbackMonitor()
+mon.start()
+time.sleep(0.3)
+mod.RUNNING = False
+mon.stop()
+mod._wait_chimes_for_test()
+PYEOF
+grep -q 'pactl-env LC_ALL=C LANG=C LANGUAGE=C' "${HK_LOG}"
+grep -qx "pw-play --media-role=Game --latency=20ms --volume=1.0 ${HK_SOUND}" "${HK_PLAY_LOG}"
+
+# Restore simple fake pactl for fallback test
+cat > "${HK_BIN}/pactl" <<EOF
+#!/usr/bin/env bash
+echo "pactl \$*" >> "${HK_LOG}"
+exit 0
+EOF
+chmod +x "${HK_BIN}/pactl"
+
+# Explicit volume_chime falls back to paplay if pw-play is missing
+rm -f "${HK_BIN}/pw-play"
+: > "${HK_PLAY_LOG}"
+PATH="${HK_BIN}" OPD_VOLUME_SOUND="${HK_SOUND}" \
+    /usr/bin/python3 "${GAMEMODE_HOTKEYS}" --test-action volume_chime
+grep -qx "paplay --latency-msec=20 --stream-name=opd-volume-chime ${HK_SOUND}" "${HK_PLAY_LOG}"
 
 : > "${HK_LOG}"
 PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action micmute
 grep -qx 'wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle' "${HK_LOG}"
 
+# wpctl fails -> mute falls back cleanly to pactl
 cat > "${HK_BIN}/wpctl" <<EOF
 #!/usr/bin/env bash
 exit 1
 EOF
 chmod +x "${HK_BIN}/wpctl"
 : > "${HK_LOG}"
-PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action mute
+PATH="${HK_BIN}:${PATH}" OPD_GAMEMODE_STATE_DIR="${HK_STATE}" python3 "${GAMEMODE_HOTKEYS}" --test-action mute
 grep -qx 'pactl set-sink-mute @DEFAULT_SINK@ toggle' "${HK_LOG}"
 
 printf '2047\n' > "${HK_BL}/max_brightness"

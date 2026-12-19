@@ -3545,7 +3545,51 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   2. 无头 `gamescope --backend headless -W 1280 -H 720 ... --xwayland-count 2 --disable-layers --mangoapp` 端到端冒烟：实跑 `opd-gamemode-hotkeys` 日志完整打印全部 8 条 `binding: (OPD2413...) -> Adding new trigger [XF86...].` 且 `SIGTERM` 退出码为 `0`；随后 `opd-game --mangohud -- vkcube --c 60` 成功清除 `no_display` `MANGOHUD_CONFIGFILE`、命中 `adreno: probing platform GPU sysfs for msm_dpu` 并以 `vkcube_opd_rc=0` 正常退出。
   3. 构建并升级安装 `opd2413-gaming-0.1-22.noarch.rpm`（SHA-256 `764e477a554b5bcc8a28a35482b10388d3579bbb5cbe1aa8c01a9f040b96b012`），`sudo rpm -V opd2413-gaming` 零输出。
   4. `/usr/bin/steamos-polkit-helpers/steamos-priv-write` 实测写入当前 `/sys/class/backlight/backlight/brightness`（`1372`）返回 `0` 且拒绝 `/etc/passwd` 返回非 `0`；`pkexec /usr/libexec/opd2413/opd-session-switch status` 返回 `none`；`/etc/plasmalogin.conf.d/` 仅留 `50-autologin.conf`；`getenforce = Enforcing` 且 `sudo ausearch -m avc -ts recent` 为 `<no matches>`；`sudo filefrag -v /boot/efi/KSHIM.CHO` 为 `1 extent found`；`systemctl --failed` 仅见先前回溯调查无头测试遗留的 `drkonqi-coredump-processor` 瞬态实例，无新增异常服务。
-  5. **真机实测结果（`2026-12-19` `07:57–08:46`）**：Game Mode 下游戏运行、左上角 `MangoHud v0.8.4` 性能浮层及 Pogo 键盘音量加减均正常工作（`真机通过`；`steamui_audio.txt` 确认音量 `0.51 -> 0.62 -> 0.37` 正常变化）。待后续 `0.1-23` 补齐音量调节提示音、静音键联动 SteamOS 静音图标以及屏幕右边缘左滑唤出快捷菜单。
+  5. **真机实测结果（`2026-12-19` `07:57–08:46`）**：Game Mode 下游戏运行、左上角 `MangoHud v0.8.4` 性能浮层及 Pogo 键盘音量加减均正常工作（`真机通过`；`steamui_audio.txt` 确认音量 `0.51 -> 0.62 -> 0.37` 正常变化）。待后续 `0.1-23` 补齐音量调节提示音、静音键联动 SteamOS 静音图标以及屏幕右边缘左滑唤出快捷菜单。`0.1-18`–`0.1-22` 已于 `d240726` 提交到本地 `main`（未推送）。
+
+### `0.1-23` SteamOS 音量提示音、静音 OSD 图标与右边缘左滑快捷菜单（`2026-12-19`，预期与判据）
+
+- **根因定位（`sp.js` 反查、`session.log` 与 `gamescope-3.16.31` 核验）：**
+  1. **音量加减无提示音**：Steam 的 `VolumePopin` 仅在 UI 滑块拖拽结束（`onChangeComplete`）时播放 `deck_ui_volume.wav`，按下硬件音量键走 `RegisterForVolumeButtonPressed` 只弹出音量条、不主动播音。
+  2. **静音键看起来无作用**：`session.log` 证明 `OPD2413Mute` 已注册成功，但 Steam `VolumePopin` 的 `AudioVolumeIcon` 仅监听音量数值（仅当 `flVolume == 0` 才显示静音喇叭图标），不响应 PipeWire 的独立 `Mute` 标记。
+  3. **右边缘左滑无法唤出快捷菜单**：Fedora 原版 `gamescope-3.16.31` 未包含上游/ArmadaOS 的 `enable_touch_gestures` 边缘手势补丁。
+- **改动范围与验收判据：**
+  1. [opd-gamemode-hotkeys](../packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys)：
+     - 静音改为“记录当前音量至 `${OPD_GAMEMODE_STATE_DIR}/mute-volume` → 置 `0.0` + `mute=1`”触发 Steam 原生静音图标（`🔇`），再次按下或退出 Game Mode 时还原原音量（退出若仍处于静音则保留 `mute=1`）。
+     - 新增 `VolumeFeedbackMonitor` 后台线程（`pactl subscribe`，空闲 0% CPU）：监听 default sink 变化播放 `deck_ui_volume.wav`（回退 KDE `audio-volume-change.oga` → freedesktop `.oga`，经 `pw-play --media-role=Notification` 播放，90 ms 防抖不叠音）；若静音时按音量键拉高则自动解除静音。
+     - 连接 socket 激活的触摸手势服务，收到 `right_edge` 后经 `ctypes libX11` 向 Steam `:0` 窗口发送 `XSendEvent` `Control_L + '2'` 唤出快捷菜单（在游戏全屏态同样生效）。
+  2. 新增 [opd-gamemode-touchd](../packaging/opd2413-gaming/src/libexec/opd-gamemode-touchd) 及 [opd2413-gamemode-touch.socket](../packaging/opd2413-gaming/src/systemd-system/opd2413-gamemode-touch.socket) / [opd2413-gamemode-touch.service](../packaging/opd2413-gaming/src/systemd-system/opd2413-gamemode-touch.service)：按需 socket 激活（桌面态 `inactive`，零常驻开销），经 `SO_PEERCRED` 仅放行带 `OPD_GAMEMODE_SESSION=1` 且对应 UID 存在活跃 `gamescope`/`gamescope-wl` 进程的客户端；纯只读 `O_RDONLY | O_NONBLOCK` 打开 `NVTCapacitiveTouchScreen`（绝不 `EVIOCGRAB`），复用 ArmadaOS `0033`+`0039` 状态机（右边缘 `7%`、内滑 `8%`、横向占优 `inward > across * 2.0`、等待所有手指抬起 + `100 ms` 宽限窗）。
+  3. 同步更新 [opd2413-gaming.spec](../packaging/opd2413-gaming/opd2413-gaming.spec) 与 [tests/gaming-test.sh](../tests/gaming-test.sh)。
+- **离线验证与装机结果（`2026-12-19`，`离线通过` + 装机与 socket 激活验收通过，待用户真机复测）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过（含 `opd-gamemode-touchd --self-test` 5/5、静音存/恢复音量、`pw-play`/`paplay` 提示音回退与 `pactl` 静音回退）。
+  2. 无头 `gamescope` + X11 接收窗实测 `opd-gamemode-hotkeys --test-action qam` 精确送达 4 事件序列 `[(2, 37, 0, 1), (2, 11, 4, 1), (3, 11, 4, 1), (3, 37, 4, 1)]`（`PASS: XSendEvent Ctrl+2 QAM sequence exact match`）。
+  3. 构建并升级安装 `opd2413-gaming-0.1-23.noarch.rpm`（SHA-256 `3f00b5b3fe8d10a6c3692a2ed6a5d2b2b6e4a6e290a9952db7467eb2cacebb71`），`sudo rpm -V opd2413-gaming` 零差异。
+  4. 实机 `SELinux Enforcing` 下的 socket 激活与鉴权校验：`opd2413-gamemode-touch.socket` `enabled`/`active`、桌面态 `service` `inactive`；普通桌面客户端连接被日志记录拒绝并立即断开回到 `inactive`；无头 Game Mode 会话接入后成功激活、`watching /dev/input/event2 (0..3391 x 0..2399)`，退出后自动断开回到 `inactive`；`ausearch -m avc -ts recent` 为 `<no matches>`、`pkexec ... status` 为 `none`、`KSHIM.CHO` 保持 `1 extent found`、`50-autologin.conf` 未改动。
+- **真机实测结果（`2026-12-19` `09:05–09:07`）：**
+  1. 静音键弹出静音喇叭 OSD 图标：`真机通过`。
+  2. 屏幕右侧边缘向左滑动唤出 Steam Deck 快捷菜单（`session.log` 见 `edge swipe -> Steam QAM (win=0x1400006)`）：`真机通过`。
+  3. 音量加减提示音：`真机失败`——`~/.local/state/wireplumber/stream-properties` 中 `Output/Audio:media.role:Notification` 被记为 `"mute":true`，导致 `pw-play --media-role=Notification` 播出的提示音被 WirePlumber 静音；同时连按音量键（~150–250 ms 间隔）时旧版 `_reap_chime_locked()` 对前一进程发 `SIGTERM` 会在默认 100 ms 缓冲下截断短音频。
+  4. Game Mode UI 缩放异常复现：`真机失败`（字体变大、视口内容偏少）——9 次真实启动的 `webhelper.txt` + `systemdisplaymanager.txt` + `session.log` 对照证实：`gamescope` 初始将 XWayland `#0` 设为 `3392x2400@120`（`274×193 mm`），Steam 启动约 1 s 后通过 `GAMESCOPE_XWAYLAND_MODE_CONTROL` 将 `#0` 切到 `1920x1080@120`；若 `steamwebhelper` 在切换前先锁死倍率，会把针对 `3392x2400` 算出的 `--force-device-scale-factor=2.34` 套在 `1920x1080` 上（逻辑仅 `820×461`，并伴随 `GLXBadPixmap`），而切换先到达时则是正常的 `1.28`。
+
+### `0.1-24` 修复音量提示音 WirePlumber 静音与 Game Mode 2.34x 缩放竞态（`2026-12-19`，预期与判据）
+
+- **改动范围与预期：**
+  1. [opd-gamemode-steam](../packaging/opd2413-gaming/src/libexec/opd-gamemode-steam)：新增 `set_steam_xwayland_mode()`，在启动 Steam（以及 exit 42 重启 Steam）之前校验 `GAMESCOPE_XWAYLAND_SERVER_ID=0` 并通过 `GAMESCOPE_XWAYLAND_MODE_CONTROL="0,1920,1080,0"` 将 XWayland `#0` 预先设为 `1920x1080`（可经 `OPD_GAMEMODE_STEAM_WIDTH`/`OPD_GAMEMODE_STEAM_HEIGHT` 覆盖或设 `0` 关闭），每 25 ms 重开 `Display*` 轮询尺寸（最长 1.5 s），保持游戏用 XWayland `#1`（`1696x1200`）不受影响；同时保留 `GAMESCOPE_STEAM_MAX_HEIGHT=1200` 作为兜底。预期消除 `steamwebhelper` 在模式切换前锁死 `2.34x` 倍率的启动竞态。不修改用户 `config.vdf`。
+  2. [opd-gamemode-hotkeys](../packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys)：
+     - 播放命令改为 `pw-play --media-role=Game --latency=20ms --volume=1.0`（回退 `paplay --latency-msec=20 --stream-name=opd-volume-chime`），彻底移除 `--media-role=Notification`，规避 WirePlumber 通知静音策略。
+     - 将单进程强杀改为最多 4 路并发队列（`_prune_chimes_locked()` 只回收已退出进程，70 ms 防抖），避免连按音量键截断短音。
+     - 新增 `_prepare_chime_sound()` 为未压缩 PCM WAV 原子生成 `60 ms` 前导零采样缓冲（`OPD_VOLUME_WAKE_PAD_MS=60`，设为 `0` 关闭，缓存于 `${OPD_GAMEMODE_STATE_DIR}/volume-chime-pad60.wav`），缓解 Q6APM 扬声器 `SUSPENDED` 冷唤醒吃掉 `deck_ui_volume.wav` 前 `0..49 ms` 瞬态的问题。
+     - 新增 `_c_env()` 强制 `_run_cmd()` 与 `pactl subscribe` 使用 `LC_ALL=C`/`LANG=C`/`LANGUAGE=C`；`VolumeFeedbackMonitor._run()` 升级为自动重连循环并增加 `stderr` `flush=True` 实时诊断日志；`--test-action` 结束改为等待子播放进程退出（`_wait_chimes_for_test()`）。
+  3. [tests/gaming-test.sh](../tests/gaming-test.sh)：更新 `pw-play`/`paplay` 新参数断言（并反查无 `--media-role=Notification`），新增 60 ms WAV 前导静音填充与 `=0` 旁路测试、`VolumeFeedbackMonitor` 在 `LANGUAGE=zh_CN` 下触发 `Game` 角色提示音端到端测试、以及 `opd-gamemode-steam` 语法与关键符号断言。
+- **离线验证与装机结果（`2026-12-19`，`离线通过` + 装机验收通过，待用户真机复测）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过（输出 `volume monitor connected (vol=0.50)`、`volume chime 0.50->0.55`、`PASS: opd2413-gaming offline tests`）。
+  2. 无头 `gamescope --backend headless -W 3392 -H 2400 -w 1696 -h 1200 ... --xwayland-count 2` 验证工作树与已安装的 `/usr/libexec/opd2413/opd-gamemode-steam`：均输出 `wlserver: Updating mode for xwayland server #0: 1920x1080@120` 与 `opd-gamemode-steam: XWayland #0 pre-sized to 1920x1080`，fake Steam 启动瞬间读到 `DISPLAY=:2 dims=1920x1080`、`STEAM_GAME_DISPLAY_0=:3 dims=1696x1200`。
+  3. 实机 WirePlumber 非侵入静音流校验：后台播放 1 s 纯静音 WAV 时 `pw-play --media-role=Game --latency=20ms --volume=1.0` 的 `Sink Input #830` 为 `Mute: no`、`Volume: 100% / 0.00 dB`、`node.latency = "882/44100"`、`media.role = "game"`。
+  4. 构建并升级安装 `opd2413-gaming-0.1-24.noarch.rpm`（SHA-256 `858b8b4099dd879baee5d160867de50d1f07287451981c27b0ade5c2ccac3407`）：`rpm -q opd2413-gaming` 为 `0.1-24.noarch`、`sudo rpm -V opd2413-gaming` 零输出、`opd2413-gamemode-touch.socket` `enabled`/`active` 且桌面态 `service` `inactive`、`pkexec /usr/libexec/opd2413/opd-session-switch status` 为 `none`、`/etc/plasmalogin.conf.d/` 仅含原 `50-autologin.conf`、`getenforce = Enforcing` 且 `sudo ausearch -m avc -ts recent` 为 `<no matches>`、`sudo filefrag -v /boot/efi/KSHIM.CHO` 为 `1 extent found`。暂未提交 Git，待用户真机复测通过后一并提交 `0.1-23`–`0.1-24`。
+- **真机实测结果（`2026-12-19` `09:26–09:30`，`真机通过`）：**
+  1. `session.log` 显示 `opd-gamemode-steam: XWayland #0 pre-sized to 1920x1080` 且无中途模式切换；`webhelper.txt`（`09:26:52`）首次直接锁定 `--force-device-scale-factor=1.28`，无 `2.34` 竞态。
+  2. `session.log` 记录 `opd-gamemode-hotkeys: volume monitor connected (vol=0.67)` 及多轮静音还原、连续音量加减的 `volume chime` 触发；用户确认音量提示音、UI 缩放、静音 OSD 图标与右边缘左滑快捷菜单均正常（`真机通过`）。
+  3. **新发现（待后续按需补齐）**：经右侧快捷菜单开启的性能浮层调用的是 Fedora 原版 `mangohud-0.8.3~rc1-4.fc45` 的 `/usr/bin/mangoapp`（非 `~/.local` 自编 Adreno `v0.8.4` `libMangoHud.so`），缺少高通主线 `msm_dpu` GPU 与 `qcom-battmgr-bat` 电池适配（`session.log` 见 `No battery found`、`Failed to initialize CPU power data`、`Unknown option 'nis_steam_sharpness'`），且高档位下触发 `imgui.cpp:10783` 空 ID 断言崩溃并被 `gamescopereaper` 反复重启。后续可开启 `-Dmangoapp=true` 编译 `~/.local/bin/mangoapp` 并置入 Game Mode `PATH` 头部解决。
 
 
 
