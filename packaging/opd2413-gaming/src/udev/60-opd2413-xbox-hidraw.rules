@@ -1,0 +1,24 @@
+# Xbox Bluetooth controllers (including compatible controllers using Xbox IDs).
+# Adapted from ArmadaOS 60-armada-xbox-hidraw.rules; runs before 73-seat-late.rules
+# so systemd uaccess grants the active seat user ACL on /dev/hidraw* for Steam/SDL HIDAPI.
+ACTION=="remove", GOTO="opd2413_xbox_hidraw_end"
+SUBSYSTEM!="hidraw", GOTO="opd2413_xbox_hidraw_end"
+
+# xpadneo deliberately uses evdev and disables hidraw to avoid double mapping.
+DRIVERS=="xpadneo", GOTO="opd2413_xbox_hidraw_end"
+
+# Xbox One S (original & revised BT)
+KERNELS=="0005:045E:02E0.*", MODE="0660", TAG+="uaccess"
+KERNELS=="0005:045E:02FD.*", MODE="0660", TAG+="uaccess"
+# Xbox One S (BLE)
+KERNELS=="0005:045E:0B20.*", MODE="0660", TAG+="uaccess"
+# Xbox Elite Series 2 (BT & BLE)
+KERNELS=="0005:045E:0B05.*", MODE="0660", TAG+="uaccess"
+KERNELS=="0005:045E:0B22.*", MODE="0660", TAG+="uaccess"
+# Xbox Series X|S (BLE)
+KERNELS=="0005:045E:0B13.*", MODE="0660", TAG+="uaccess"
+# Xbox Adaptive Controller (BT & BLE)
+KERNELS=="0005:045E:0B0C.*", MODE="0660", TAG+="uaccess"
+KERNELS=="0005:045E:0B21.*", MODE="0660", TAG+="uaccess"
+
+LABEL="opd2413_xbox_hidraw_end"

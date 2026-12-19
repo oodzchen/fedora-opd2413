@@ -4,26 +4,503 @@
 # steamos-session-select exit flag is present, then exits so gamescope tears down.
 set -euo pipefail
 
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE || true
+export QT_QPA_PLATFORM=xcb
+
 STATE_DIR="${OPD_GAMEMODE_STATE_DIR:-}"
+OPD_STEAM_BIN="${OPD_STEAM_BIN:-/usr/bin/steam}"
 if [[ -n "$STATE_DIR" ]]; then
     mkdir -p -m 0700 "$STATE_DIR"
     printf '%s\n' "$$" > "${STATE_DIR}/steam-wrapper.pid"
 fi
 
+printf 'opd-gamemode-steam: DISPLAY=%s STEAM_GAME_DISPLAY_0=%s GAMESCOPE_WAYLAND_DISPLAY=%s\n' \
+    "${DISPLAY:-}" "${STEAM_GAME_DISPLAY_0:-}" "${GAMESCOPE_WAYLAND_DISPLAY:-}"
+
 child_pid=""
+diag_pid=""
+hotkeys_pid=""
 pending_signal=0
+
+cleanup_diag() {
+    if [[ -n "$diag_pid" ]]; then
+        kill "$diag_pid" 2>/dev/null || true
+        wait "$diag_pid" 2>/dev/null || true
+        diag_pid=""
+    fi
+}
+
+cleanup_hotkeys() {
+    if [[ -n "$hotkeys_pid" ]]; then
+        kill "$hotkeys_pid" 2>/dev/null || true
+        wait "$hotkeys_pid" 2>/dev/null || true
+        hotkeys_pid=""
+    fi
+}
+
+start_hotkeys() {
+    local hotkeys_bin="${OPD_GAMEMODE_HOTKEYS_BIN:-/usr/libexec/opd2413/opd-gamemode-hotkeys}"
+    [[ "${OPD_GAMEMODE_HOTKEYS:-1}" == "1" ]] || return 0
+    [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" && -x "$hotkeys_bin" ]] || return 0
+    "$hotkeys_bin" >&2 &
+    hotkeys_pid=$!
+}
+
+set_steam_max_height() {
+    local max_h="${OPD_GAMEMODE_STEAM_MAX_HEIGHT:-1200}" server
+    [[ -n "${DISPLAY:-}" && "$max_h" =~ ^[0-9]+$ && "$max_h" -gt 0 ]] || return 0
+    command -v xprop >/dev/null 2>&1 || return 0
+    server="$(LC_ALL=C xprop -display "${DISPLAY}" -root GAMESCOPE_XWAYLAND_SERVER_ID 2>/dev/null || true)"
+    if [[ "$server" == 'GAMESCOPE_XWAYLAND_SERVER_ID(CARDINAL) = 0' ]]; then
+        xprop -display "${DISPLAY}" -root -f GAMESCOPE_STEAM_MAX_HEIGHT 32c -set GAMESCOPE_STEAM_MAX_HEIGHT "$max_h" >/dev/null 2>&1 || true
+    fi
+}
+
+start_focus_diag() {
+    local focus_fix="${OPD_GAMEMODE_FOCUS_FIX:-1}"
+    local focus_diag="${OPD_GAMEMODE_FOCUS_DIAG:-1}"
+    [[ "$focus_fix" == "1" || "$focus_diag" == "1" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    [[ -n "${DISPLAY:-}" && -n "${STEAM_GAME_DISPLAY_0:-}" ]] || return 0
+
+    python3 - "${DISPLAY}" "${STEAM_GAME_DISPLAY_0}" "${focus_fix}" "${focus_diag}" <<'PYEOF' >&2 &
+import collections
+import ctypes
+import glob
+import signal
+import subprocess
+import sys
+import time
+
+CTRL_DPY = sys.argv[1]
+GAME_DPY = sys.argv[2]
+FOCUS_FIX = sys.argv[3] == "1"
+FOCUS_DIAG = sys.argv[4] == "1"
+running = True
+
+
+def _stop(_sig, _frame):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+signal.signal(signal.SIGHUP, _stop)
+
+try:
+    x11 = ctypes.CDLL("libX11.so.6")
+except OSError:
+    sys.exit(0)
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("cls", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong),
+        ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong),
+        ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XQueryTree.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+    ctypes.POINTER(ctypes.c_uint),
+]
+x11.XQueryTree.restype = ctypes.c_int
+x11.XGetWindowAttributes.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.POINTER(XWindowAttributes),
+]
+x11.XGetWindowAttributes.restype = ctypes.c_int
+x11.XChangeWindowAttributes.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.POINTER(XSetWindowAttributes),
+]
+x11.XChangeWindowAttributes.restype = ctypes.c_int
+x11.XMoveWindow.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_int,
+    ctypes.c_int,
+]
+x11.XMoveWindow.restype = ctypes.c_int
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XSync.restype = ctypes.c_int
+x11.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_long,
+    ctypes.c_long,
+    ctypes.c_int,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+x11.XGetWindowProperty.restype = ctypes.c_int
+x11.XFree.argtypes = [ctypes.c_void_p]
+ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_noop_err = ERR_CB(lambda _d, _e: 0)
+x11.XSetErrorHandler(_noop_err)
+
+XA_CARDINAL = 6
+CW_OVERRIDE_REDIRECT = 1 << 9
+
+
+def read_cardinal_list(dpy, wid, atom):
+    if not atom:
+        return []
+    actual_type = ctypes.c_ulong(0)
+    actual_fmt = ctypes.c_int(0)
+    nitems = ctypes.c_ulong(0)
+    bytes_after = ctypes.c_ulong(0)
+    prop = ctypes.c_void_p(0)
+    rc = x11.XGetWindowProperty(
+        dpy,
+        wid,
+        atom,
+        0,
+        256,
+        0,
+        XA_CARDINAL,
+        ctypes.byref(actual_type),
+        ctypes.byref(actual_fmt),
+        ctypes.byref(nitems),
+        ctypes.byref(bytes_after),
+        ctypes.byref(prop),
+    )
+    if rc != 0 or not prop.value:
+        return []
+    try:
+        if nitems.value > 0 and actual_fmt.value == 32:
+            arr = ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))
+            return [int(arr[i]) for i in range(nitems.value)]
+    finally:
+        x11.XFree(prop)
+    return []
+
+
+def read_cardinal(dpy, wid, atom):
+    vals = read_cardinal_list(dpy, wid, atom)
+    return vals[0] if vals else None
+
+
+def get_children(dpy, wid):
+    root_ret = ctypes.c_ulong(0)
+    parent_ret = ctypes.c_ulong(0)
+    children_ptr = ctypes.POINTER(ctypes.c_ulong)()
+    nchildren = ctypes.c_uint(0)
+    if not x11.XQueryTree(
+        dpy,
+        wid,
+        ctypes.byref(root_ret),
+        ctypes.byref(parent_ret),
+        ctypes.byref(children_ptr),
+        ctypes.byref(nchildren),
+    ):
+        return []
+    try:
+        return [int(children_ptr[i]) for i in range(nchildren.value)]
+    finally:
+        if children_ptr:
+            x11.XFree(children_ptr)
+
+
+def find_viewable_game_windows(dpy):
+    root = x11.XDefaultRootWindow(dpy)
+    steam_atom = x11.XInternAtom(dpy, b"STEAM_GAME", 1)
+    pid_atom = x11.XInternAtom(dpy, b"_NET_WM_PID", 1)
+    if not steam_atom:
+        return [], []
+    hits = []
+    candidates = []
+    queue = [(root, 0)]
+    attrs = XWindowAttributes()
+    while queue:
+        wid, depth = queue.pop(0)
+        if wid != root and x11.XGetWindowAttributes(dpy, wid, ctypes.byref(attrs)):
+            if attrs.map_state == 2:
+                app_id = read_cardinal(dpy, wid, steam_atom)
+                if app_id and app_id != 769:
+                    pid = read_cardinal(dpy, wid, pid_atom)
+                    row = (
+                        wid,
+                        app_id,
+                        pid,
+                        attrs.x,
+                        attrs.y,
+                        attrs.width,
+                        attrs.height,
+                        attrs.override_redirect,
+                        depth,
+                    )
+                    hits.append(row)
+                    if (
+                        depth == 1
+                        and attrs.cls == 1
+                        and attrs.width >= 320
+                        and attrs.height >= 200
+                    ):
+                        candidates.append(row)
+        if depth < 5:
+            for child in get_children(dpy, wid):
+                queue.append((child, depth + 1))
+    return hits, candidates
+
+
+def repair_window(game_dpy, ctrl_dpy, ctrl_root, apps_atom, row, attempt):
+    wid, app_id, _pid, x, y, width, height, or_flag, _depth = row
+    print(
+        f"opd-gamemode-focus: repairing hidden game window win={hex(wid)} app={app_id} "
+        f"size={width}x{height} pos={x},{y} or={or_flag} (attempt {attempt}/3)",
+        flush=True,
+    )
+    if or_flag != 0:
+        swa = XSetWindowAttributes()
+        swa.override_redirect = 0
+        x11.XChangeWindowAttributes(game_dpy, wid, CW_OVERRIDE_REDIRECT, ctypes.byref(swa))
+        x11.XSync(game_dpy, 0)
+    # Trigger a zero-resize ConfigureNotify so gamescope steamcompmgr refreshes cached
+    # override_redirect without firing VK_ERROR_OUT_OF_DATE_KHR on active swapchains.
+    x11.XMoveWindow(game_dpy, wid, x + 1, y)
+    x11.XSync(game_dpy, 0)
+    time.sleep(0.03)
+    x11.XMoveWindow(game_dpy, wid, x, y)
+    x11.XSync(game_dpy, 0)
+    time.sleep(0.25)
+    after = sorted(set(read_cardinal_list(ctrl_dpy, ctrl_root, apps_atom)))
+    print(f"opd-gamemode-focus: post-repair GAMESCOPE_FOCUSABLE_APPS={after}", flush=True)
+
+
+def run_xprop(args):
+    try:
+        out = subprocess.check_output(["xprop", *args], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def log_mismatch(hits, focused_gfx):
+    print(
+        f"opd-gamemode-diag: viewable STEAM_GAME on {GAME_DPY} lacks focus on {CTRL_DPY} "
+        f"(GAMESCOPE_FOCUSED_APP_GFX={focused_gfx})",
+        flush=True,
+    )
+    ctrl_props = run_xprop(["-display", CTRL_DPY, "-root"])
+    for line in ctrl_props.splitlines():
+        if line.startswith("GAMESCOPE_"):
+            print(f"opd-gamemode-diag: {CTRL_DPY} {line}", flush=True)
+
+    dpy = x11.XOpenDisplay(GAME_DPY.encode())
+    seen_pids = set()
+    try:
+        for wid, app_id, pid, _x, _y, width, height, or_flag, depth in hits:
+            win_props = run_xprop(
+                [
+                    "-display",
+                    GAME_DPY,
+                    "-id",
+                    hex(wid),
+                    "STEAM_GAME",
+                    "_WINE_ALLOW_FLIP",
+                    "_NET_WM_PID",
+                    "WM_CLASS",
+                    "WM_NAME",
+                ]
+            )
+            print(
+                f"opd-gamemode-diag: win={hex(wid)} app={app_id} size={width}x{height} "
+                f"or={or_flag} depth={depth} pid={pid} :: " + "; ".join(win_props.splitlines()),
+                flush=True,
+            )
+            if dpy:
+                for cwid in get_children(dpy, wid)[:6]:
+                    cprops = run_xprop(
+                        [
+                            "-display",
+                            GAME_DPY,
+                            "-id",
+                            hex(cwid),
+                            "STEAM_GAME",
+                            "_WINE_ALLOW_FLIP",
+                            "_NET_WM_PID",
+                        ]
+                    )
+                    if cprops:
+                        print(
+                            f"opd-gamemode-diag:   child={hex(cwid)} :: " + "; ".join(cprops.splitlines()),
+                            flush=True,
+                        )
+            if pid and pid not in seen_pids:
+                seen_pids.add(pid)
+                wchans = collections.Counter()
+                for path in glob.glob(f"/proc/{pid}/task/*/wchan"):
+                    try:
+                        with open(path, "r", encoding="utf-8", errors="replace") as f:
+                            wchans[f.read().strip() or "?"] += 1
+                    except OSError:
+                        pass
+                if wchans:
+                    top = ", ".join(f"{k}:{v}" for k, v in wchans.most_common(5))
+                    print(f"opd-gamemode-diag: pid={pid} wchan top5: {top}", flush=True)
+    finally:
+        if dpy:
+            x11.XCloseDisplay(dpy)
+
+
+streaks = {}
+reported = set()
+missing_streak = {}
+attempts = {}
+last_attempt = {}
+
+while running:
+    time.sleep(1)
+    if not running:
+        break
+
+    game_dpy = x11.XOpenDisplay(GAME_DPY.encode())
+    ctrl_dpy = x11.XOpenDisplay(CTRL_DPY.encode())
+    if not game_dpy or not ctrl_dpy:
+        if game_dpy:
+            x11.XCloseDisplay(game_dpy)
+        if ctrl_dpy:
+            x11.XCloseDisplay(ctrl_dpy)
+        continue
+
+    try:
+        hits, candidates = find_viewable_game_windows(game_dpy)
+        ctrl_root = x11.XDefaultRootWindow(ctrl_dpy)
+        gfx_atom = x11.XInternAtom(ctrl_dpy, b"GAMESCOPE_FOCUSED_APP_GFX", 1)
+        apps_atom = x11.XInternAtom(ctrl_dpy, b"GAMESCOPE_FOCUSABLE_APPS", 1)
+        focused_gfx = read_cardinal(ctrl_dpy, ctrl_root, gfx_atom)
+        focusable_apps = set(read_cardinal_list(ctrl_dpy, ctrl_root, apps_atom))
+
+        if FOCUS_FIX:
+            live_keys = {(row[0], row[1]) for row in candidates}
+            for key in list(missing_streak.keys()):
+                if key not in live_keys or key[1] in focusable_apps:
+                    missing_streak.pop(key, None)
+                    attempts.pop(key, None)
+                    last_attempt.pop(key, None)
+
+            now = time.monotonic()
+            for row in candidates:
+                key = (row[0], row[1])
+                if row[1] in focusable_apps:
+                    missing_streak.pop(key, None)
+                    attempts.pop(key, None)
+                    last_attempt.pop(key, None)
+                    continue
+                missing_streak[key] = missing_streak.get(key, 0) + 1
+                if (
+                    missing_streak[key] >= 2
+                    and attempts.get(key, 0) < 3
+                    and now - last_attempt.get(key, 0.0) >= 2.0
+                ):
+                    n = attempts.get(key, 0) + 1
+                    attempts[key] = n
+                    last_attempt[key] = now
+                    repair_window(game_dpy, ctrl_dpy, ctrl_root, apps_atom, row, n)
+                    focusable_apps = set(read_cardinal_list(ctrl_dpy, ctrl_root, apps_atom))
+                    now = time.monotonic()
+    finally:
+        x11.XCloseDisplay(game_dpy)
+        x11.XCloseDisplay(ctrl_dpy)
+
+    if FOCUS_DIAG:
+        active_apps = {row[1] for row in hits}
+        for app_id in list(streaks.keys()):
+            if app_id not in active_apps or focused_gfx == app_id:
+                streaks.pop(app_id, None)
+
+        for app_id in sorted(active_apps):
+            if focused_gfx == app_id:
+                continue
+            streaks[app_id] = streaks.get(app_id, 0) + 1
+            if streaks[app_id] >= 10 and app_id not in reported:
+                reported.add(app_id)
+                app_hits = [h for h in hits if h[1] == app_id]
+                log_mismatch(app_hits, focused_gfx)
+PYEOF
+    diag_pid=$!
+}
 
 forward_signal() {
     local sig_num="$1" sig_name="$2"
     pending_signal="$sig_num"
+    cleanup_diag
+    cleanup_hotkeys
     if [[ -n "$child_pid" ]]; then
         kill -s "$sig_name" "$child_pid" 2>/dev/null || true
     fi
 }
 
+trap 'cleanup_diag; cleanup_hotkeys' EXIT
 trap 'forward_signal 15 TERM' TERM
 trap 'forward_signal 2 INT' INT
 trap 'forward_signal 1 HUP' HUP
+
+set_steam_max_height
+start_focus_diag
+start_hotkeys
 
 while (( pending_signal == 0 )); do
     if [[ -n "$STATE_DIR" && -e "${STATE_DIR}/exit.flag" ]]; then
@@ -34,7 +511,7 @@ while (( pending_signal == 0 )); do
         /usr/libexec/opd2413/opd-gamemode-bt-sync || true
     fi
 
-    /usr/bin/steam -gamepadui -steamos3 -steampal -steamdeck "$@" &
+    "${OPD_STEAM_BIN}" -gamepadui -steamos3 -steampal -steamdeck "$@" &
     child_pid=$!
 
     if (( pending_signal != 0 )); then

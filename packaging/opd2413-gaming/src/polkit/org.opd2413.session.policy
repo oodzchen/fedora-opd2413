@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OPD2413</vendor>
+  <action id="org.opd2413.session.switch">
+    <description>Switch between KDE Desktop and Game Mode</description>
+    <description xml:lang="zh_CN">在 KDE 桌面模式与游戏模式之间切换</description>
+    <message>Authentication is required to switch graphical sessions</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/opd2413/opd-session-switch</annotate>
+  </action>
+</policyconfig>

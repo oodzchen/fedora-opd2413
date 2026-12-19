@@ -10,6 +10,9 @@ SESSION_SELECT="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-session-select"
 GAMEMODE_SESSION="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-session"
 GAMEMODE_STEAM="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-steam"
 GAMEMODE_BT_SYNC="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-bt-sync"
+GAMEMODE_HOTKEYS="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys"
+PRIV_WRITE="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-priv-write"
+SESSION_SWITCH="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-session-switch"
 TURNIP_INST="${ROOT}/tools/gaming/install-turnip-arm.py"
 PROTON_INST="${ROOT}/tools/gaming/install-proton-arm.py"
 
@@ -18,6 +21,7 @@ bash -n "${STEAM_BIN}"
 bash -n "${SESSION_SELECT}"
 bash -n "${GAMEMODE_SESSION}"
 bash -n "${GAMEMODE_STEAM}"
+bash -n "${SESSION_SWITCH}"
 python3 -m py_compile "${OPD_POWER}" "${GAMEMODE_BT_SYNC}" "${TURNIP_INST}" "${PROTON_INST}"
 
 TMP="$(mktemp -d)"
@@ -274,17 +278,49 @@ python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"max_map_c
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"kde_profile": "performance"'
 
 # 3. Game Mode outer gamescope / mangohud / webhelper guards & steamos-session-select
+FAKE_OVERLAY="${TMP}/gameoverlayrenderer.so"
+: > "${FAKE_OVERLAY}"
+
+# Verify ARM64 gameoverlayrenderer preload and Game Mode --present-mode behavior
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 DISABLE_GAMESCOPE_WSI=0 SteamAppId=1245620 OPD_STEAM_ARM64_OVERLAY_SO="${FAKE_OVERLAY}" "${OPD_GAME}" --dry-run --present-mode mailbox -- echo hi)"
+grep -q "^LD_PRELOAD=${FAKE_OVERLAY}$" <<<"$out"
+grep -q '^MESA_VK_WSI_PRESENT_MODE=$' <<<"$out"
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 DISABLE_GAMESCOPE_WSI=1 SteamAppId=1245620 OPD_STEAM_ARM64_OVERLAY_SO="${FAKE_OVERLAY}" "${OPD_GAME}" --dry-run --present-mode mailbox -- echo hi)"
+grep -q "^LD_PRELOAD=${FAKE_OVERLAY}$" <<<"$out"
+grep -q '^MESA_VK_WSI_PRESENT_MODE=mailbox$' <<<"$out"
+err_out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 DISABLE_GAMESCOPE_WSI=1 SteamAppId=1245620 OPD_STEAM_ARM64_OVERLAY_SO="${FAKE_OVERLAY}" "${OPD_GAME}" -- true 2>&1 >/dev/null)"
+grep -q 'opd-game: gamemode env: .* wsi=disabled ' <<<"$err_out"
+
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 SteamAppId=1245620 OPD_STEAM_ARM64_OVERLAY_SO="${FAKE_OVERLAY}" LD_PRELOAD="/tmp/existing.so:${FAKE_OVERLAY}" "${OPD_GAME}" --dry-run --present-mode mailbox -- echo hi)"
+grep -q "^LD_PRELOAD=/tmp/existing\.so:${FAKE_OVERLAY}$" <<<"$out"
+grep -q '^MESA_VK_WSI_PRESENT_MODE=$' <<<"$out"
+
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY -u OPD_GAMEMODE_SESSION OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --present-mode mailbox -- echo hi)"
+grep -q '^MESA_VK_WSI_PRESENT_MODE=mailbox$' <<<"$out"
+
 out="$(env -u OPD_GAMEMODE_SESSION OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" GAMESCOPE_WAYLAND_DISPLAY=gamescope-0 "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
 grep -q '^IN_OUTER_GAMESCOPE=1$' <<<"$out"
 grep -q '^DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' <<<"$out"
 ! grep -q '^EXEC: .*gamescope ' <<<"$out"
 
-out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 OPD_GAMEMODE_STATE_DIR="${TMP}/gm_state" MANGOHUD_CONFIGFILE="${TMP}/gm_state/mangohud-config" "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
 grep -q '^IN_OUTER_GAMESCOPE=1$' <<<"$out"
 grep -q '^DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' <<<"$out"
-grep -q '^MANGOHUD=$' <<<"$out"
+grep -q '^MANGOHUD=1$' <<<"$out"
+grep -q '^MANGOHUD_CONFIGFILE=$' <<<"$out"
 ! grep -q '^EXEC: .*gamescope ' <<<"$out"
-! grep -q '^EXEC: .*mangohud ' <<<"$out"
+grep -q '^EXEC: .*mangohud echo hi$' <<<"$out"
+
+out="$(env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 MANGOHUD_CONFIGFILE="/tmp/my-custom.conf" "${OPD_GAME}" --dry-run --mangohud -- echo hi)"
+grep -q '^MANGOHUD=1$' <<<"$out"
+grep -q '^MANGOHUD_CONFIGFILE=/tmp/my-custom\.conf$' <<<"$out"
+
+FAKE_HOME="${TMP}/fake_home"
+mkdir -p "${FAKE_HOME}/.local/bin"
+printf '#!/usr/bin/env bash\nexec "$@"\n' > "${FAKE_HOME}/.local/bin/mangohud"
+chmod +x "${FAKE_HOME}/.local/bin/mangohud"
+out="$(HOME="${FAKE_HOME}" env -u GAMESCOPE_WAYLAND_DISPLAY OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 "${OPD_GAME}" --dry-run --mangohud -- echo hi)"
+grep -q "^EXEC: .*/fake_home/\.local/bin/mangohud echo hi$" <<<"$out"
 
 out="$(env -u GAMESCOPE_WAYLAND_DISPLAY -u OPD_GAMEMODE_SESSION OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --gamescope --mangohud -- echo hi)"
 grep -q '^IN_OUTER_GAMESCOPE=0$' <<<"$out"
@@ -297,7 +333,7 @@ mkdir -p "${GM_TMP}"
 sleep 15 &
 dummy_pid=$!
 printf '%s\n' "${dummy_pid}" > "${GM_TMP}/steam-wrapper.pid"
-OPD_GAMEMODE_STATE_DIR="${GM_TMP}" OPD_SESSION_SELECT_NO_STEAM_SHUTDOWN=1 "${SESSION_SELECT}" desktop
+OPD_GAMEMODE_STATE_DIR="${GM_TMP}" OPD_SESSION_SELECT_NO_STEAM_SHUTDOWN=1 OPD_SESSION_SELECT_NO_PKEXEC=1 "${SESSION_SELECT}" desktop
 wait "${dummy_pid}" 2>/dev/null || true
 test -f "${GM_TMP}/exit.flag"
 ! kill -0 "${dummy_pid}" 2>/dev/null
@@ -305,7 +341,131 @@ rc=0
 "${SESSION_SELECT}" bogus 2>/dev/null || rc=$?
 test "${rc}" -eq 2
 
-# 4. BlueZ gamepad tuning config and opd-gamemode-bt-sync
+grep -q '^export DISABLE_GAMESCOPE_WSI="\${DISABLE_GAMESCOPE_WSI:-1}"$' "${GAMEMODE_SESSION}"
+grep -q '^export vk_xwayland_wait_ready=false$' "${GAMEMODE_SESSION}"
+grep -q '^ulimit -c 0 ' "${GAMEMODE_SESSION}"
+grep -q '^export GAMESCOPE_DISABLE_ASYNC_FLIPS=1$' "${GAMEMODE_SESSION}"
+grep -q '^export GAMESCOPE_ZENITY_DISABLE=1$' "${GAMEMODE_SESSION}"
+grep -q '^export SteamDeck=1$' "${GAMEMODE_SESSION}"
+grep -q '^export DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_GAMESCOPE_HDR_SUPPORTED=0$' "${GAMEMODE_SESSION}"
+grep -q 'STEAM_USE_MANGOAPP=1' "${GAMEMODE_SESSION}"
+grep -q 'systemctl --user unset-environment' "${GAMEMODE_SESSION}"
+grep -q -- '--disable-layers' "${GAMEMODE_SESSION}"
+grep -q -- '--debug-focus' "${GAMEMODE_SESSION}"
+grep -q -- '-S fit' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_ENABLE_VOLUME_HANDLER=1$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_DISABLE_AUDIO_DEVICE_SWITCHING=1$' "${GAMEMODE_SESSION}"
+! awk '/^GS_ARGS=\(/,/^\)/' "${GAMEMODE_SESSION}" | grep -q -E '(^|[[:space:]])(-f|--force-windows-fullscreen)([[:space:]]|$)'
+grep -q 'opd2413-gamemode' "${GAMEMODE_SESSION}"
+grep -q 'session\.log' "${GAMEMODE_SESSION}"
+grep -q 'unset WAYLAND_DISPLAY XDG_SESSION_TYPE' "${GAMEMODE_STEAM}"
+grep -q 'cleanup_diag' "${GAMEMODE_STEAM}"
+grep -q 'start_hotkeys' "${GAMEMODE_STEAM}"
+grep -q 'cleanup_hotkeys' "${GAMEMODE_STEAM}"
+grep -q 'GAMESCOPE_STEAM_MAX_HEIGHT' "${GAMEMODE_STEAM}"
+grep -q 'XMoveWindow' "${GAMEMODE_STEAM}"
+grep -q 'XChangeWindowAttributes' "${GAMEMODE_STEAM}"
+grep -q 'OPD_GAMEMODE_FOCUS_FIX' "${GAMEMODE_STEAM}"
+grep -q 'OPD_STEAM_BIN' "${GAMEMODE_STEAM}"
+for script_path in "${OPD_GAME}" "${SESSION_SELECT}" "${GAMEMODE_SESSION}" "${GAMEMODE_STEAM}" "${SESSION_SWITCH}"; do
+    bash -n "${script_path}"
+done
+grep -q 'gamescope-wl' "${SESSION_SWITCH}"
+grep -q 'Seat' "${SESSION_SWITCH}"
+grep -q 'Remote' "${SESSION_SWITCH}"
+grep -q '/dev/tty1' "${SESSION_SWITCH}"
+! grep -qE '(^|[[:space:]])eval([[:space:]]|$)' "${SESSION_SWITCH}"
+
+# 4. One-click plasmalogin switcher + polkit XML + tmpfiles boot cleanup
+PL_DIR="${TMP}/plasmalogin.conf.d"
+SW_LOG="${TMP}/session-switch.log"
+out="$(OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" status)"
+test "$out" = "none"
+
+: > "${SW_LOG}"
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" OPD_SESSION_SWITCH_DRY_RUN=1 OPD_SESSION_SWITCH_USER=testuser OPD_SESSION_SWITCH_UID=1000 OPD_SESSION_SWITCH_LOG="${SW_LOG}" "${SESSION_SWITCH}" gamescope
+grep -q '^User=testuser$' "${PL_DIR}/90-opd2413-session-switch.conf"
+grep -q '^Session=opd2413-gamemode\.desktop$' "${PL_DIR}/90-opd2413-session-switch.conf"
+grep -q '^Relogin=false$' "${PL_DIR}/90-opd2413-session-switch.conf"
+! grep -q '^Relogin=true$' "${PL_DIR}/90-opd2413-session-switch.conf"
+python3 - "${SW_LOG}" "write-conf testuser opd2413-gamemode.desktop" "0" <<'PYEOF'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+expected_write = sys.argv[2]
+expect_stop_gs = sys.argv[3] == "1"
+def idx_match(prefix):
+    for i, l in enumerate(lines):
+        if l.startswith(prefix):
+            return i
+    raise AssertionError(f"missing {prefix!r} in {lines}")
+i_write = lines.index(expected_write)
+i_stop_dm = lines.index("system-systemctl stop plasmalogin.service")
+i_stop_user = idx_match("user-systemctl stop ")
+assert "plasma-kwin_wayland.service" in lines[i_stop_user]
+assert "graphical-session.target" in lines[i_stop_user]
+i_sessions = lines.index("cleanup-user-sessions")
+i_greeter = lines.index("cleanup-greeter")
+i_tty1 = lines.index("wait-tty1-free")
+i_unset = max(i for i, l in enumerate(lines) if l.startswith("user-systemctl unset-environment WAYLAND_DISPLAY "))
+i_start_dm = lines.index("system-systemctl start plasmalogin.service")
+if expect_stop_gs:
+    i_stop_gs = lines.index("stop-gamescope")
+    assert i_write < i_stop_dm < i_stop_user < i_stop_gs < i_sessions < i_greeter < i_tty1 < i_unset < i_start_dm, lines
+else:
+    assert "stop-gamescope" not in lines, lines
+    assert i_write < i_stop_dm < i_stop_user < i_sessions < i_greeter < i_tty1 < i_unset < i_start_dm, lines
+assert i_start_dm == len(lines) - 1, lines
+PYEOF
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" status | grep -q '^active$'
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" status | grep -q '^Session=opd2413-gamemode\.desktop$'
+
+: > "${SW_LOG}"
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" OPD_SESSION_SWITCH_DRY_RUN=1 OPD_SESSION_SWITCH_USER=testuser OPD_SESSION_SWITCH_UID=1000 OPD_SESSION_SWITCH_LOG="${SW_LOG}" "${SESSION_SWITCH}" plasma
+grep -q '^Session=plasma\.desktop$' "${PL_DIR}/90-opd2413-session-switch.conf"
+grep -q '^Relogin=false$' "${PL_DIR}/90-opd2413-session-switch.conf"
+! grep -q '^Relogin=true$' "${PL_DIR}/90-opd2413-session-switch.conf"
+python3 - "${SW_LOG}" "write-conf testuser plasma.desktop" "1" <<'PYEOF'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+expected_write = sys.argv[2]
+expect_stop_gs = sys.argv[3] == "1"
+def idx_match(prefix):
+    for i, l in enumerate(lines):
+        if l.startswith(prefix):
+            return i
+    raise AssertionError(f"missing {prefix!r} in {lines}")
+i_write = lines.index(expected_write)
+i_stop_dm = lines.index("system-systemctl stop plasmalogin.service")
+i_stop_user = idx_match("user-systemctl stop ")
+assert "plasma-kwin_wayland.service" in lines[i_stop_user]
+assert "graphical-session.target" in lines[i_stop_user]
+i_sessions = lines.index("cleanup-user-sessions")
+i_greeter = lines.index("cleanup-greeter")
+i_tty1 = lines.index("wait-tty1-free")
+i_unset = max(i for i, l in enumerate(lines) if l.startswith("user-systemctl unset-environment WAYLAND_DISPLAY "))
+i_start_dm = lines.index("system-systemctl start plasmalogin.service")
+if expect_stop_gs:
+    i_stop_gs = lines.index("stop-gamescope")
+    assert i_write < i_stop_dm < i_stop_user < i_stop_gs < i_sessions < i_greeter < i_tty1 < i_unset < i_start_dm, lines
+else:
+    assert "stop-gamescope" not in lines, lines
+    assert i_write < i_stop_dm < i_stop_user < i_sessions < i_greeter < i_tty1 < i_unset < i_start_dm, lines
+assert i_start_dm == len(lines) - 1, lines
+PYEOF
+
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" clear
+test ! -e "${PL_DIR}/90-opd2413-session-switch.conf"
+test "$(OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" status)" = "none"
+
+rc=0
+OPD_PLASMALOGIN_CONF_DIR="${PL_DIR}" "${SESSION_SWITCH}" bogus 2>/dev/null || rc=$?
+test "${rc}" -eq 2
+
+python3 -c 'import xml.etree.ElementTree as ET; ET.parse("'"${ROOT}/packaging/opd2413-gaming/src/polkit/org.opd2413.session.policy"'")'
+grep -q '^r! /etc/plasmalogin\.conf\.d/90-opd2413-session-switch\.conf$' "${ROOT}/packaging/opd2413-gaming/src/tmpfiles/60-opd2413-gaming.conf"
+
+# 5. BlueZ gamepad tuning config and opd-gamemode-bt-sync
 python3 - "${ROOT}/packaging/opd2413-gaming/src/bluetooth/opd2413-main.conf" <<'PYEOF'
 import configparser
 import sys
@@ -432,6 +592,86 @@ printf '"InstallConfigStore"\n{\n\t"Broken"\n' > "${BT_TMP}/malformed.vdf"
 OPD_BT_POWERED_OVERRIDE=1 OPD_STEAM_CONFIG_VDF="${BT_TMP}/malformed.vdf" python3 "${GAMEMODE_BT_SYNC}" 2>"${BT_TMP}/mal.err"
 grep -q 'malformed' "${BT_TMP}/mal.err"
 test "$(wc -l < "${BT_TMP}/malformed.vdf")" -eq 3
+
+# 6. Xbox Bluetooth hidraw uaccess udev rule and RPM spec wiring
+XBOX_UDEV="${ROOT}/packaging/opd2413-gaming/src/udev/60-opd2413-xbox-hidraw.rules"
+GAMING_SPEC="${ROOT}/packaging/opd2413-gaming/opd2413-gaming.spec"
+test -f "${XBOX_UDEV}"
+grep -q '0005:045E:0B13\.\*' "${XBOX_UDEV}"
+grep -q 'DRIVERS=="xpadneo"' "${XBOX_UDEV}"
+grep -q 'TAG+="uaccess"' "${XBOX_UDEV}"
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm verify --no-style "${XBOX_UDEV}" >/dev/null 2>&1 || udevadm verify "${XBOX_UDEV}"
+fi
+grep -q '60-opd2413-xbox-hidraw\.rules' "${GAMING_SPEC}"
+grep -q 'opd-gamemode-hotkeys' "${GAMING_SPEC}"
+grep -q 'steamos-priv-write' "${GAMING_SPEC}"
+
+# 7. steamos-priv-write & opd-gamemode-hotkeys offline checks
+bash -n "${PRIV_WRITE}"
+python3 -m py_compile "${GAMEMODE_HOTKEYS}"
+
+for bad_args in \
+    "/etc/passwd 100" \
+    "/sys/class/backlight/../power/state 100" \
+    "/sys/class/leds/kbd/brightness 100" \
+    "/sys/class/backlight/backlight/brightness abc"
+do
+    set -- $bad_args
+    set +e
+    "${PRIV_WRITE}" "$1" "$2" >/dev/null 2>&1
+    rc=$?
+    set -e
+    test "${rc}" -ne 0
+done
+
+HK_TMP="${TMP}/hotkeys"
+HK_BIN="${HK_TMP}/bin"
+HK_BL="${HK_TMP}/bl"
+mkdir -p "${HK_BIN}" "${HK_BL}"
+HK_LOG="${HK_TMP}/calls.log"
+: > "${HK_LOG}"
+
+cat > "${HK_BIN}/wpctl" <<EOF
+#!/usr/bin/env bash
+echo "wpctl \$*" >> "${HK_LOG}"
+exit 0
+EOF
+cat > "${HK_BIN}/pactl" <<EOF
+#!/usr/bin/env bash
+echo "pactl \$*" >> "${HK_LOG}"
+exit 0
+EOF
+chmod +x "${HK_BIN}/wpctl" "${HK_BIN}/pactl"
+
+PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action mute
+grep -qx 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle' "${HK_LOG}"
+
+: > "${HK_LOG}"
+PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action micmute
+grep -qx 'wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle' "${HK_LOG}"
+
+cat > "${HK_BIN}/wpctl" <<EOF
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "${HK_BIN}/wpctl"
+: > "${HK_LOG}"
+PATH="${HK_BIN}:${PATH}" python3 "${GAMEMODE_HOTKEYS}" --test-action mute
+grep -qx 'pactl set-sink-mute @DEFAULT_SINK@ toggle' "${HK_LOG}"
+
+printf '2047\n' > "${HK_BL}/max_brightness"
+printf '200\n' > "${HK_BL}/brightness"
+OPD_BACKLIGHT_DIR="${HK_BL}" python3 "${GAMEMODE_HOTKEYS}" --test-action brightness_down
+test "$(cat "${HK_BL}/brightness")" = "98"
+
+printf '50\n' > "${HK_BL}/brightness"
+OPD_BACKLIGHT_DIR="${HK_BL}" python3 "${GAMEMODE_HOTKEYS}" --test-action brightness_down
+test "$(cat "${HK_BL}/brightness")" = "41"
+
+printf '2000\n' > "${HK_BL}/brightness"
+OPD_BACKLIGHT_DIR="${HK_BL}" python3 "${GAMEMODE_HOTKEYS}" --test-action brightness_up
+test "$(cat "${HK_BL}/brightness")" = "2047"
 
 # Live read-only smoke test on real /sys
 python3 "${OPD_POWER}" status >/dev/null

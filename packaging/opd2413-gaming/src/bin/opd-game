@@ -205,9 +205,7 @@ fi
 
 if [[ -n "$PRESENT_MODE" ]]; then
     case "$PRESENT_MODE" in
-        immediate|mailbox|relaxed|fifo)
-            export MESA_VK_WSI_PRESENT_MODE="$PRESENT_MODE"
-            ;;
+        immediate|mailbox|relaxed|fifo) ;;
         *)
             echo "opd-game: invalid --present-mode '$PRESENT_MODE'" >&2
             exit 2
@@ -321,6 +319,41 @@ export DISABLE_WEBHELPER_ACQUIRE_RETRY="${DISABLE_WEBHELPER_ACQUIRE_RETRY:-1}"
 IN_OUTER_GAMESCOPE=0
 if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || "${OPD_GAMEMODE_SESSION:-0}" == "1" ]]; then
     IN_OUTER_GAMESCOPE=1
+fi
+
+if [[ -n "$PRESENT_MODE" ]]; then
+    if [[ "${OPD_GAMEMODE_SESSION:-0}" == "1" && "${DISABLE_GAMESCOPE_WSI:-0}" != "1" ]]; then
+        unset MESA_VK_WSI_PRESENT_MODE || true
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            echo "opd-game: inside Game Mode; deferring --present-mode to gamescope WSI" >&2
+        fi
+    else
+        export MESA_VK_WSI_PRESENT_MODE="$PRESENT_MODE"
+    fi
+fi
+
+STEAM_ROOT_DIR="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-${STEAMROOT:-${HOME}/.local/share/Steam}}"
+ARM64_OVERLAY_SO="${OPD_STEAM_ARM64_OVERLAY_SO:-${STEAM_ROOT_DIR}/steamrtarm64/gameoverlayrenderer.so}"
+ARM64_OVERLAY_STATUS="none"
+if [[ ( -n "${SteamAppId:-}" || -n "${SteamGameId:-}" || "${OPD_GAMEMODE_SESSION:-0}" == "1" || "${LD_PRELOAD:-}" == *gameoverlayrenderer.so* ) && "${SUPPRESS_STEAM_OVERLAY:-0}" != "1" ]]; then
+    if [[ -f "$ARM64_OVERLAY_SO" ]]; then
+        if [[ ":${LD_PRELOAD:-}:" != *":${ARM64_OVERLAY_SO}:"* && ":${LD_PRELOAD:-}:" != *"/steamrtarm64/gameoverlayrenderer.so:"* ]]; then
+            export LD_PRELOAD="${LD_PRELOAD:+${LD_PRELOAD}:}${ARM64_OVERLAY_SO}"
+            ARM64_OVERLAY_STATUS="added"
+        else
+            ARM64_OVERLAY_STATUS="present"
+        fi
+    else
+        ARM64_OVERLAY_STATUS="missing"
+    fi
+fi
+
+if [[ "${OPD_GAMEMODE_SESSION:-0}" == "1" && "$DRY_RUN" -eq 0 ]]; then
+    wsi_state="enabled"
+    if [[ "${DISABLE_GAMESCOPE_WSI:-0}" == "1" ]]; then
+        wsi_state="disabled"
+    fi
+    echo "opd-game: gamemode env: app=${SteamAppId:-${SteamGameId:-none}} display=${DISPLAY:-none} wsi=${wsi_state} arm64_overlay=${ARM64_OVERLAY_STATUS}" >&2
 fi
 
 UCLAMP_MIN=256
@@ -469,15 +502,25 @@ if [[ -n "$LOG_PERF_DIR" ]]; then
 fi
 
 if [[ "$USE_MANGOHUD" -eq 1 ]]; then
-    if [[ "${OPD_GAMEMODE_SESSION:-0}" == "1" && -z "$LOG_PERF_DIR" ]]; then
-        if [[ "$DRY_RUN" -eq 0 ]]; then
-            echo "opd-game: inside Game Mode (--mangoapp active); skipping game mangohud layer" >&2
+    # Game Mode exports MANGOHUD_CONFIGFILE=.../opd-gamemode/mangohud-config (initially
+    # no_display for mangoapp). Unset only that session-managed file so explicit
+    # per-game --mangohud reads ~/.config/MangoHud/MangoHud.conf while preserving any
+    # user-provided custom MANGOHUD_CONFIGFILE.
+    if [[ -n "${MANGOHUD_CONFIGFILE:-}" ]]; then
+        if [[ -n "${OPD_GAMEMODE_STATE_DIR:-}" && "${MANGOHUD_CONFIGFILE}" == "${OPD_GAMEMODE_STATE_DIR}/mangohud-config" ]] || \
+           [[ "${MANGOHUD_CONFIGFILE}" == */opd-gamemode/mangohud-config ]]; then
+            unset MANGOHUD_CONFIGFILE
         fi
-    else
-        export MANGOHUD=1
-        if command -v mangohud >/dev/null 2>&1; then
-            CMD=(mangohud "${CMD[@]}")
-        fi
+    fi
+    export MANGOHUD=1
+    MANGOHUD_BIN=""
+    if [[ -x "${HOME:-}/.local/bin/mangohud" ]]; then
+        MANGOHUD_BIN="${HOME}/.local/bin/mangohud"
+    elif command -v mangohud >/dev/null 2>&1; then
+        MANGOHUD_BIN="$(command -v mangohud)"
+    fi
+    if [[ -n "$MANGOHUD_BIN" ]]; then
+        CMD=("$MANGOHUD_BIN" "${CMD[@]}")
     fi
 fi
 
@@ -554,9 +597,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     printf 'DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER=%s\n' "${DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER:-}"
     printf 'GAMESCOPE_FORCE_VULKAN_REALTIME=%s\n' "${GAMESCOPE_FORCE_VULKAN_REALTIME:-}"
     printf 'DISABLE_WEBHELPER_ACQUIRE_RETRY=%s\n' "${DISABLE_WEBHELPER_ACQUIRE_RETRY:-}"
+    printf 'LD_PRELOAD=%s\n' "${LD_PRELOAD:-}"
     printf 'IN_OUTER_GAMESCOPE=%s\n' "$IN_OUTER_GAMESCOPE"
     printf 'MANGOHUD=%s\n' "${MANGOHUD:-}"
     printf 'MANGOHUD_CONFIG=%s\n' "${MANGOHUD_CONFIG:-}"
+    printf 'MANGOHUD_CONFIGFILE=%s\n' "${MANGOHUD_CONFIGFILE:-}"
     printf 'VK_DRIVER_FILES=%s\n' "${VK_DRIVER_FILES:-}"
     printf 'CORES=%s\n' "$CORE_LIST"
     printf 'WINE_CPU_TOPOLOGY=%s\n' "${WINE_CPU_TOPOLOGY:-}"

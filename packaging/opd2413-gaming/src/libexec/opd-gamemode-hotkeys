@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Game Mode Wayland global hotkey bridge for OPD2413.
+
+Registers keyboard media/brightness/mute shortcuts directly against Gamescope's
+`gamescope_action_binding_manager` v1 global protocol so hotkeys work across both
+Steam GamepadUI and fullscreen games without touching /dev/input permissions.
+VolumeUp/VolumeDown are deliberately left to Steam (STEAM_ENABLE_VOLUME_HANDLER=1).
+"""
+
+import argparse
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+XKB_KEY_XF86MonBrightnessUp = 0x1008FF02
+XKB_KEY_XF86MonBrightnessDown = 0x1008FF03
+XKB_KEY_XF86AudioMute = 0x1008FF12
+XKB_KEY_XF86AudioPlay = 0x1008FF14
+XKB_KEY_XF86AudioPrev = 0x1008FF16
+XKB_KEY_XF86AudioNext = 0x1008FF17
+XKB_KEY_XF86AudioPause = 0x1008FF31
+XKB_KEY_XF86AudioMicMute = 0x1008FFB2
+
+RUNNING = True
+
+
+def _stop(_sig, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def _run_cmd(args, timeout=2.0):
+    try:
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def handle_mute():
+    rc, _ = _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    if rc == 0:
+        return True
+    rc, _ = _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+    return rc == 0
+
+
+def handle_micmute():
+    rc, _ = _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+    if rc == 0:
+        return True
+    rc, _ = _run_cmd(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
+    return rc == 0
+
+
+def _find_backlight_dir():
+    override = os.environ.get("OPD_BACKLIGHT_DIR", "").strip()
+    if override:
+        if os.path.isdir(override):
+            return override
+        return None
+    default = "/sys/class/backlight/backlight"
+    if os.path.isdir(default):
+        return default
+    base = "/sys/class/backlight"
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base)):
+            cand = os.path.join(base, name)
+            if os.path.isdir(cand):
+                return cand
+    return None
+
+
+def _write_backlight(bl_dir, new_val):
+    brightness_path = os.path.join(bl_dir, "brightness")
+    priv_bin = os.environ.get(
+        "OPD_PRIV_WRITE_BIN", "/usr/bin/steamos-polkit-helpers/steamos-priv-write"
+    )
+    if (
+        priv_bin
+        and os.path.isfile(priv_bin)
+        and os.access(priv_bin, os.X_OK)
+        and brightness_path.startswith("/sys/class/backlight/")
+    ):
+        rc, _ = _run_cmd([priv_bin, brightness_path, str(new_val)])
+        if rc == 0:
+            return True
+
+    if brightness_path.startswith("/sys/class/backlight/"):
+        bl_name = os.path.basename(os.path.normpath(bl_dir))
+        rc, _ = _run_cmd(
+            [
+                "busctl",
+                "--system",
+                "call",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1/session/auto",
+                "org.freedesktop.login1.Session",
+                "SetBrightness",
+                "ssu",
+                "backlight",
+                bl_name,
+                str(new_val),
+            ]
+        )
+        if rc == 0:
+            return True
+
+    try:
+        with open(brightness_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{new_val}\n")
+        return True
+    except OSError:
+        return False
+
+
+def handle_brightness(direction):
+    bl_dir = _find_backlight_dir()
+    if not bl_dir:
+        return False
+    try:
+        with open(os.path.join(bl_dir, "max_brightness"), "r", encoding="utf-8") as fh:
+            max_b = int(fh.read().strip())
+        with open(os.path.join(bl_dir, "brightness"), "r", encoding="utf-8") as fh:
+            cur_b = int(fh.read().strip())
+    except (OSError, ValueError):
+        return False
+
+    if max_b <= 0:
+        return False
+
+    step = max(1, round(max_b * 0.05))
+    min_b = min(max_b, max(1, round(max_b * 0.02)))
+    if direction < 0:
+        new_val = max(min_b, cur_b - step)
+    else:
+        new_val = min(max_b, cur_b + step)
+
+    return _write_backlight(bl_dir, new_val)
+
+
+def handle_mpris(method):
+    rc, out = _run_cmd(["busctl", "--user", "list", "--no-legend"])
+    if rc != 0:
+        return False
+    targets = []
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("org.mpris.MediaPlayer2."):
+            targets.append(parts[0])
+    if not targets:
+        return True
+    ok = False
+    for name in targets:
+        crc, _ = _run_cmd(
+            [
+                "busctl",
+                "--user",
+                "call",
+                name,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+                method,
+            ]
+        )
+        if crc == 0:
+            ok = True
+    return ok
+
+
+ACTIONS = {
+    "mute": handle_mute,
+    "micmute": handle_micmute,
+    "brightness_down": lambda: handle_brightness(-1),
+    "brightness_up": lambda: handle_brightness(1),
+    "media_play_pause": lambda: handle_mpris("PlayPause"),
+    "media_prev": lambda: handle_mpris("Previous"),
+    "media_next": lambda: handle_mpris("Next"),
+}
+
+
+def _wl_str(text):
+    raw = text.encode("utf-8") + b"\0"
+    pad = (-len(raw)) & 3
+    return struct.pack("<I", len(raw)) + raw + (b"\0" * pad)
+
+
+def _wl_msg(obj_id, opcode, payload=b""):
+    size = 8 + len(payload)
+    return struct.pack("<II", obj_id, (size << 16) | opcode) + payload
+
+
+def _connect_wayland_socket():
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    wl_disp = os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", "")
+    if not runtime_dir or not wl_disp:
+        return None
+    sock_path = wl_disp if os.path.isabs(wl_disp) else os.path.join(runtime_dir, wl_disp)
+
+    deadline = time.monotonic() + 5.0
+    while RUNNING:
+        if os.path.exists(sock_path):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(sock_path)
+                return s
+            except OSError:
+                s.close()
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+    return None
+
+
+def _parse_frames(sock, buf):
+    r, _, _ = select.select([sock], [], [], 0.5)
+    if not r:
+        return buf, [], False
+    chunk = sock.recv(4096)
+    if not chunk:
+        return buf, [], True
+    buf += chunk
+    frames = []
+    off = 0
+    while off + 8 <= len(buf):
+        obj_id, size_op = struct.unpack_from("<II", buf, off)
+        size = size_op >> 16
+        opcode = size_op & 0xFFFF
+        if size < 8 or off + size > len(buf):
+            break
+        frames.append((obj_id, opcode, buf[off + 8 : off + size]))
+        off += size
+    return buf[off:], frames, False
+
+
+def run_daemon():
+    sock = _connect_wayland_socket()
+    if sock is None:
+        print(
+            "opd-gamemode-hotkeys: gamescope Wayland socket unavailable; exiting",
+            file=sys.stderr,
+        )
+        return 0
+
+    try:
+        # wl_display(1).get_registry(opcode=1, new_id=2) + sync(opcode=0, new_id=3)
+        sock.sendall(
+            _wl_msg(1, 1, struct.pack("<I", 2))
+            + _wl_msg(1, 0, struct.pack("<I", 3))
+        )
+
+        buf = b""
+        mgr_global = None
+        synced = False
+        while RUNNING and not synced:
+            buf, frames, eof = _parse_frames(sock, buf)
+            if eof:
+                return 0
+            for obj_id, opcode, body in frames:
+                if obj_id == 1 and opcode == 0 and len(body) >= 12:
+                    err_obj, err_code, slen = struct.unpack_from("<III", body, 0)
+                    msg = body[12 : 12 + max(0, slen - 1)].decode("utf-8", "replace")
+                    print(
+                        f"opd-gamemode-hotkeys: wayland error obj={err_obj} code={err_code}: {msg}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if obj_id == 2 and opcode == 0 and len(body) >= 8:
+                    gname, slen = struct.unpack_from("<II", body, 0)
+                    iface = body[8 : 8 + max(0, slen - 1)].decode("utf-8", "replace")
+                    ver_off = 8 + ((slen + 3) & ~3)
+                    if ver_off + 4 <= len(body):
+                        (ver,) = struct.unpack_from("<I", body, ver_off)
+                        if iface == "gamescope_action_binding_manager":
+                            mgr_global = (gname, min(ver, 1))
+                elif obj_id == 3 and opcode == 0:
+                    synced = True
+
+        if not RUNNING:
+            return 0
+        if mgr_global is None:
+            print(
+                "opd-gamemode-hotkeys: gamescope_action_binding_manager unavailable",
+                file=sys.stderr,
+            )
+            return 0
+
+        # Bind manager as object id 4
+        out = _wl_msg(
+            2,
+            0,
+            struct.pack("<I", mgr_global[0])
+            + _wl_str("gamescope_action_binding_manager")
+            + struct.pack("<II", mgr_global[1], 4),
+        )
+
+        bindings = [
+            ("OPD2413Mute", XKB_KEY_XF86AudioMute, handle_mute),
+            ("OPD2413MicMute", XKB_KEY_XF86AudioMicMute, handle_micmute),
+            (
+                "OPD2413BrightnessDown",
+                XKB_KEY_XF86MonBrightnessDown,
+                lambda: handle_brightness(-1),
+            ),
+            (
+                "OPD2413BrightnessUp",
+                XKB_KEY_XF86MonBrightnessUp,
+                lambda: handle_brightness(1),
+            ),
+            ("OPD2413MediaPlay", XKB_KEY_XF86AudioPlay, lambda: handle_mpris("PlayPause")),
+            ("OPD2413MediaPause", XKB_KEY_XF86AudioPause, lambda: handle_mpris("PlayPause")),
+            ("OPD2413MediaPrev", XKB_KEY_XF86AudioPrev, lambda: handle_mpris("Previous")),
+            ("OPD2413MediaNext", XKB_KEY_XF86AudioNext, lambda: handle_mpris("Next")),
+        ]
+
+        handlers = {}
+        next_id = 5
+        for desc, keysym, fn in bindings:
+            bid = next_id
+            next_id += 1
+            handlers[bid] = fn
+            # create_action_binding(1), set_description(1), add_keyboard_trigger(2), arm(4)
+            out += _wl_msg(4, 1, struct.pack("<I", bid))
+            out += _wl_msg(bid, 1, _wl_str(desc))
+            out += _wl_msg(bid, 2, struct.pack("<II", 4, keysym))
+            out += _wl_msg(bid, 4, struct.pack("<I", 0))
+
+        out += _wl_msg(1, 0, struct.pack("<I", next_id))
+        sock.sendall(out)
+
+        while RUNNING:
+            buf, frames, eof = _parse_frames(sock, buf)
+            if eof:
+                return 0
+            for obj_id, opcode, body in frames:
+                if obj_id == 1 and opcode == 0 and len(body) >= 12:
+                    err_obj, err_code, slen = struct.unpack_from("<III", body, 0)
+                    msg = body[12 : 12 + max(0, slen - 1)].decode("utf-8", "replace")
+                    print(
+                        f"opd-gamemode-hotkeys: wayland error obj={err_obj} code={err_code}: {msg}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if opcode == 0 and obj_id in handlers:
+                    handlers[obj_id]()
+        return 0
+    finally:
+        sock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="OPD2413 Game Mode hotkey bridge")
+    parser.add_argument(
+        "--test-action",
+        choices=sorted(ACTIONS.keys()),
+        help="Execute one hotkey action directly and exit (for testing)",
+    )
+    args = parser.parse_args()
+
+    if args.test_action:
+        ok = ACTIONS[args.test_action]()
+        return 0 if ok else 1
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, _stop)
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=OPD2413 Session Switch Cleanup
+Exec=/usr/bin/sh -c '[ -f /etc/plasmalogin.conf.d/90-opd2413-session-switch.conf ] && exec /usr/bin/pkexec /usr/libexec/opd2413/opd-session-switch clear'
+NoDisplay=true
+OnlyShowIn=KDE;

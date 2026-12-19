@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Privileged one-shot session switcher for plasma-login-manager on OPD2413.
+# Only allows active local @wheel users (via polkit) to toggle between KDE
+# Plasma and OPD2413 Game Mode without touching permanent autologin defaults.
+set -euo pipefail
+
+CONF_DIR="${OPD_PLASMALOGIN_CONF_DIR:-/etc/plasmalogin.conf.d}"
+CONF_FILE="${CONF_DIR}/90-opd2413-session-switch.conf"
+DRY_RUN="${OPD_SESSION_SWITCH_DRY_RUN:-0}"
+SWITCH_LOG="${OPD_SESSION_SWITCH_LOG:-}"
+
+usage() {
+    echo "Usage: opd-session-switch {gamescope|plasma|clear|status}" >&2
+}
+
+log_dry_action() {
+    if [[ "$DRY_RUN" == "1" && -n "$SWITCH_LOG" ]]; then
+        printf '%s\n' "$*" >> "$SWITCH_LOG"
+    fi
+}
+
+run_system_systemctl() {
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "system-systemctl $*"
+        return 0
+    fi
+
+    systemctl "$@"
+}
+
+cleanup_orphaned_greeter() {
+    local i
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "cleanup-greeter"
+        return 0
+    fi
+
+    if id -u plasmalogin >/dev/null 2>&1 && pgrep -u plasmalogin >/dev/null 2>&1; then
+        loginctl terminate-user plasmalogin 2>/dev/null || true
+        for (( i = 0; i < 30; i++ )); do
+            pgrep -u plasmalogin >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+    fi
+}
+
+gamescope_running() {
+    local uid="$1"
+    pgrep -u "$uid" -x gamescope >/dev/null 2>&1 || pgrep -u "$uid" -x gamescope-wl >/dev/null 2>&1
+}
+
+stop_user_gamescope() {
+    local uid="$1" i
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "stop-gamescope"
+        return 0
+    fi
+
+    for (( i = 0; i < 20; i++ )); do
+        gamescope_running "$uid" || return 0
+        sleep 0.1
+    done
+    pkill -TERM -u "$uid" -x gamescope 2>/dev/null || true
+    pkill -TERM -u "$uid" -x gamescope-wl 2>/dev/null || true
+    for (( i = 0; i < 20; i++ )); do
+        gamescope_running "$uid" || return 0
+        sleep 0.1
+    done
+    pkill -KILL -u "$uid" -x gamescope 2>/dev/null || true
+    pkill -KILL -u "$uid" -x gamescope-wl 2>/dev/null || true
+    for (( i = 0; i < 10; i++ )); do
+        gamescope_running "$uid" || return 0
+        sleep 0.1
+    done
+}
+
+cleanup_user_graphical_sessions() {
+    local uid="$1" sid s_user s_remote s_seat s_class s_type s_tty k v i still
+    local -a targets=()
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "cleanup-user-sessions"
+        return 0
+    fi
+
+    while read -r sid _; do
+        [[ -n "$sid" ]] || continue
+        s_user=""
+        s_remote=""
+        s_seat=""
+        s_class=""
+        s_type=""
+        s_tty=""
+        while IFS='=' read -r k v; do
+            case "$k" in
+                User) s_user="$v" ;;
+                Remote) s_remote="$v" ;;
+                Seat) s_seat="$v" ;;
+                Class) s_class="$v" ;;
+                Type) s_type="$v" ;;
+                TTY) s_tty="$v" ;;
+            esac
+        done < <(loginctl show-session "$sid" -p User -p Remote -p Seat -p Class -p Type -p TTY 2>/dev/null || true)
+
+        if [[ "$s_user" == "$uid" && "$s_remote" == "no" && "$s_seat" == "seat0" && "$s_class" == "user" ]]; then
+            if [[ "$s_type" == "wayland" || "$s_type" == "x11" || "$s_tty" == "tty1" ]]; then
+                targets+=("$sid")
+            fi
+        fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+
+    (( ${#targets[@]} > 0 )) || return 0
+
+    for sid in "${targets[@]}"; do
+        loginctl terminate-session "$sid" 2>/dev/null || true
+    done
+
+    for (( i = 0; i < 40; i++ )); do
+        still=0
+        for sid in "${targets[@]}"; do
+            if loginctl show-session "$sid" -p Id >/dev/null 2>&1; then
+                still=1
+                break
+            fi
+        done
+        (( still == 0 )) && break
+        sleep 0.1
+    done
+}
+
+tty1_in_use() {
+    [[ -e /dev/tty1 ]] || return 1
+    if command -v fuser >/dev/null 2>&1; then
+        fuser /dev/tty1 >/dev/null 2>&1
+        return $?
+    fi
+    if command -v lsof >/dev/null 2>&1; then
+        lsof /dev/tty1 >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+wait_tty1_free() {
+    local i
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "wait-tty1-free"
+        return 0
+    fi
+
+    for (( i = 0; i < 40; i++ )); do
+        tty1_in_use || return 0
+        sleep 0.1
+    done
+}
+
+run_user_systemctl() {
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_dry_action "user-systemctl $*"
+        return 0
+    fi
+
+    [[ -S "/run/user/${caller_uid}/bus" ]] || return 1
+    runuser -u "$target_user" -- env \
+        XDG_RUNTIME_DIR="/run/user/${caller_uid}" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${caller_uid}/bus" \
+        systemctl --user "$@"
+}
+
+cleanup_user_graphical_env() {
+    run_user_systemctl unset-environment \
+        WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_SESSION_TYPE \
+        QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION \
+        GAMESCOPE_WAYLAND_DISPLAY STEAM_GAME_DISPLAY_0 \
+        OPD_GAMEMODE_SESSION OPD_GAMEMODE_STATE_DIR 2>/dev/null || true
+}
+
+stop_user_plasma_units() {
+    local i
+    run_user_systemctl stop \
+        plasma-workspace-wayland.target \
+        plasma-workspace.target \
+        plasma-core.target \
+        plasma-kwin_wayland.service \
+        plasma-plasmashell.service \
+        plasma-kded6.service \
+        plasma-ksmserver.service \
+        graphical-session.target \
+        graphical-session-pre.target 2>/dev/null || true
+
+    if [[ "$DRY_RUN" != "1" ]]; then
+        for (( i = 0; i < 50; i++ )); do
+            run_user_systemctl is-active --quiet plasma-kwin_wayland.service 2>/dev/null || break
+            sleep 0.1
+        done
+        if run_user_systemctl is-active --quiet plasma-kwin_wayland.service 2>/dev/null; then
+            run_user_systemctl kill -s SIGKILL plasma-kwin_wayland.service 2>/dev/null || true
+            sleep 0.5
+        fi
+    fi
+
+    run_user_systemctl reset-failed 2>/dev/null || true
+    cleanup_user_graphical_env
+}
+
+resolve_target_session() {
+    case "$1" in
+        gamescope) printf 'opd2413-gamemode.desktop\n' ;;
+        plasma)    printf 'plasma.desktop\n' ;;
+        *)         return 1 ;;
+    esac
+}
+
+write_switch_conf() {
+    local target_user="$1" target_session="$2" tmp_file
+    mkdir -p "$CONF_DIR"
+    tmp_file="$(mktemp "${CONF_DIR}/.90-opd2413-session-switch.XXXXXX")"
+    printf '[Autologin]\nUser=%s\nSession=%s\nRelogin=false\n' \
+        "$target_user" "$target_session" > "$tmp_file"
+    chmod 0644 "$tmp_file"
+    mv -f "$tmp_file" "$CONF_FILE"
+    log_dry_action "write-conf ${target_user} ${target_session}"
+}
+
+run_worker() {
+    local cmd="$1" target_user="$2" caller_uid="$3" target_session i
+    trap '' HUP TERM PIPE
+
+    target_session="$(resolve_target_session "$cmd")" || {
+        echo "opd-session-switch: invalid target '$cmd'" >&2
+        exit 2
+    }
+
+    if [[ -z "$caller_uid" || ! "$caller_uid" =~ ^[0-9]+$ || "$caller_uid" -eq 0 ]]; then
+        echo "opd-session-switch: non-root invoking UID required" >&2
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" != "1" ]]; then
+        if [[ "$EUID" -ne 0 ]]; then
+            echo "opd-session-switch: worker must run as root" >&2
+            exit 1
+        fi
+        local resolved_user
+        resolved_user="$(id -nu "$caller_uid")"
+        if [[ "$resolved_user" != "$target_user" ]]; then
+            echo "opd-session-switch: user mismatch for UID $caller_uid" >&2
+            exit 1
+        fi
+        if ! id -nG "$target_user" | grep -qw wheel; then
+            echo "opd-session-switch: user '$target_user' is not in wheel" >&2
+            exit 1
+        fi
+    fi
+
+    write_switch_conf "$target_user" "$target_session"
+    run_system_systemctl stop plasmalogin.service 2>/dev/null || true
+    stop_user_plasma_units
+
+    if [[ "$cmd" == "plasma" ]]; then
+        stop_user_gamescope "$caller_uid"
+    fi
+
+    cleanup_user_graphical_sessions "$caller_uid"
+    cleanup_orphaned_greeter
+    wait_tty1_free
+    cleanup_user_graphical_env
+    run_system_systemctl reset-failed plasmalogin.service 2>/dev/null || true
+
+    if [[ "$DRY_RUN" == "1" ]]; then
+        run_system_systemctl start plasmalogin.service
+        return 0
+    fi
+
+    exec systemctl --no-block start plasmalogin.service
+}
+
+cmd="${1:-}"
+
+case "$cmd" in
+    status)
+        if [[ -f "$CONF_FILE" ]]; then
+            echo "active"
+            grep '^Session=' "$CONF_FILE" || true
+        else
+            echo "none"
+        fi
+        exit 0
+        ;;
+    clear)
+        rm -f "$CONF_FILE"
+        exit 0
+        ;;
+    --worker)
+        if [[ $# -ne 4 ]]; then
+            usage
+            exit 2
+        fi
+        if [[ "$DRY_RUN" != "1" && "$EUID" -ne 0 ]]; then
+            echo "opd-session-switch: must run as root" >&2
+            exit 1
+        fi
+        run_worker "$2" "$3" "$4"
+        exit 0
+        ;;
+    gamescope|plasma)
+        if [[ "$DRY_RUN" == "1" ]]; then
+            target_user="${OPD_SESSION_SWITCH_USER:-$(id -un)}"
+            caller_uid="${OPD_SESSION_SWITCH_UID:-1000}"
+            run_worker "$cmd" "$target_user" "$caller_uid"
+            exit 0
+        fi
+
+        if [[ "$EUID" -ne 0 ]]; then
+            echo "opd-session-switch: must run as root" >&2
+            exit 1
+        fi
+        caller_uid="${PKEXEC_UID:-${SUDO_UID:-}}"
+        if [[ -z "$caller_uid" || ! "$caller_uid" =~ ^[0-9]+$ || "$caller_uid" -eq 0 ]]; then
+            echo "opd-session-switch: non-root invoking UID required" >&2
+            exit 1
+        fi
+        target_user="$(id -nu "$caller_uid")"
+        if ! id -nG "$target_user" | grep -qw wheel; then
+            echo "opd-session-switch: user '$target_user' is not in wheel" >&2
+            exit 1
+        fi
+
+        systemctl reset-failed opd-session-switch.service 2>/dev/null || true
+        if command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --system \
+                --unit=opd-session-switch \
+                --description="OPD2413 Session Switch (${cmd})" \
+                --collect --no-block \
+                /usr/libexec/opd2413/opd-session-switch --worker "$cmd" "$target_user" "$caller_uid"
+        fi
+        run_worker "$cmd" "$target_user" "$caller_uid"
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac

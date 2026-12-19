@@ -27,6 +27,10 @@ wait_pid_exit() {
     ! pid_alive "$p"
 }
 
+desktop_steam_running() {
+    pgrep -u "$(id -u)" -f "steamrtarm64/steam|linuxarm64/steam" >/dev/null 2>&1
+}
+
 target="${1:-gamescope}"
 
 case "$target" in
@@ -42,19 +46,28 @@ case "$target" in
         gs_pid="$(read_pid "${STATE_DIR}/gamescope.pid")"
         wrapper_pid="$(read_pid "${STATE_DIR}/steam-wrapper.pid")"
 
-        if [[ -n "$gs_pid" || -n "$wrapper_pid" ]]; then
-            if pid_alive "$gs_pid"; then
-                wait_pid_exit "$gs_pid" 25 || true
-            elif pid_alive "$wrapper_pid"; then
-                wait_pid_exit "$wrapper_pid" 25 || true
+        if [[ "${OPD_SESSION_SELECT_NO_PKEXEC:-0}" != "1" ]] && \
+           command -v pkexec >/dev/null 2>&1 && \
+           [[ -x /usr/libexec/opd2413/opd-session-switch ]]; then
+            sleep 0.2
+            if pkexec /usr/libexec/opd2413/opd-session-switch plasma; then
+                exit 0
             fi
+        fi
 
+        if pid_alive "$gs_pid"; then
+            wait_pid_exit "$gs_pid" 15 || true
+        elif pid_alive "$wrapper_pid"; then
+            wait_pid_exit "$wrapper_pid" 15 || true
+        fi
+
+        if [[ -n "$gs_pid" || -n "$wrapper_pid" ]]; then
             if pid_alive "$wrapper_pid"; then
                 kill -TERM "$wrapper_pid" 2>/dev/null || true
                 if pid_alive "$gs_pid"; then
-                    wait_pid_exit "$gs_pid" 20 || true
+                    wait_pid_exit "$gs_pid" 15 || true
                 else
-                    wait_pid_exit "$wrapper_pid" 20 || true
+                    wait_pid_exit "$wrapper_pid" 15 || true
                 fi
             fi
 
@@ -70,11 +83,30 @@ case "$target" in
         fi
         ;;
     gamescope)
-        if command -v qdbus6 >/dev/null 2>&1; then
-            if qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
+        if [[ "${OPD_SESSION_SELECT_NO_STEAM_SHUTDOWN:-0}" != "1" ]] && \
+           desktop_steam_running && [[ -x /usr/bin/steam ]]; then
+            /usr/bin/steam -shutdown >/dev/null 2>&1 &
+            for (( i = 0; i < 15; i++ )); do
+                desktop_steam_running || break
+                sleep 0.1
+            done
+        fi
+
+        if [[ "${OPD_SESSION_SELECT_NO_PKEXEC:-0}" != "1" ]] && \
+           command -v pkexec >/dev/null 2>&1 && \
+           [[ -x /usr/libexec/opd2413/opd-session-switch ]]; then
+            if pkexec /usr/libexec/opd2413/opd-session-switch gamescope; then
                 exit 0
             fi
         fi
+
+        for qdbus_bin in qdbus-qt6 qdbus6 qdbus; do
+            if command -v "$qdbus_bin" >/dev/null 2>&1; then
+                if "$qdbus_bin" org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
+                    exit 0
+                fi
+            fi
+        done
         if [[ -n "${XDG_SESSION_ID:-}" ]] && command -v loginctl >/dev/null 2>&1; then
             loginctl terminate-session "$XDG_SESSION_ID"
         fi

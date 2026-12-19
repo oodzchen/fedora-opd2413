@@ -1,0 +1,58 @@
+#!/usr/bin/bash
+# Restricted backlight brightness helper for OPD2413 Game Mode & SteamOS UI.
+set -euo pipefail
+
+WRITE_PATH="${1:-}"
+WRITE_VALUE="${2:-}"
+
+if [[ -z "$WRITE_PATH" ]]; then
+    echo "Usage: $0 <path> <value>" >&2
+    exit 2
+fi
+
+if [[ "$WRITE_PATH" =~ ^/sys/class/backlight/([[:alnum:]_:-][[:alnum:]_.:-]*)/brightness$ ]]; then
+    bl_name="${BASH_REMATCH[1]}"
+    if [[ ! "$WRITE_VALUE" =~ ^[0-9]+$ ]]; then
+        echo "steamos-priv-write: invalid numeric brightness value: $WRITE_VALUE" >&2
+        exit 1
+    fi
+
+    bl_dir="/sys/class/backlight/${bl_name}"
+    if [[ ! -r "${bl_dir}/max_brightness" || ! -e "${bl_dir}/brightness" ]]; then
+        echo "steamos-priv-write: backlight device not found: ${bl_dir}" >&2
+        exit 1
+    fi
+
+    max_brightness="$(<"${bl_dir}/max_brightness")"
+    if [[ ! "$max_brightness" =~ ^[0-9]+$ ]]; then
+        echo "steamos-priv-write: invalid max_brightness: ${max_brightness}" >&2
+        exit 1
+    fi
+
+    val=$(( 10#${WRITE_VALUE} ))
+    max_val=$(( 10#${max_brightness} ))
+    if (( val < 0 )); then
+        val=0
+    elif (( val > max_val )); then
+        val="$max_val"
+    fi
+
+    if command -v busctl >/dev/null 2>&1; then
+        if busctl --system call org.freedesktop.login1 \
+            /org/freedesktop/login1/session/auto org.freedesktop.login1.Session \
+            SetBrightness ssu backlight "$bl_name" "$val" >/dev/null 2>&1; then
+            exit 0
+        fi
+    fi
+
+    if [[ -w "${bl_dir}/brightness" ]]; then
+        printf '%s\n' "$val" > "${bl_dir}/brightness"
+        exit 0
+    fi
+
+    echo "steamos-priv-write: failed to set brightness on ${bl_dir}" >&2
+    exit 1
+fi
+
+echo "steamos-priv-write: refusing unsupported path: ${WRITE_PATH}" >&2
+exit 1

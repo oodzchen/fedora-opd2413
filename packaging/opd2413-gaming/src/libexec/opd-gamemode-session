@@ -3,22 +3,49 @@
 # Runs directly on DSI-1 without KDE/KWin compositing overhead.
 set -euo pipefail
 
+LOG_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/opd2413-gamemode"
+mkdir -p -m 0700 "$LOG_DIR"
+exec >"${LOG_DIR}/session.log" 2>&1
+
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/opd-gamemode-${UID}}/opd-gamemode"
 mkdir -p -m 0700 "$STATE_DIR"
 rm -f "${STATE_DIR}/exit.flag" "${STATE_DIR}/steam-wrapper.pid"
 printf '%s\n' "$$" > "${STATE_DIR}/gamescope.pid"
 
+if [[ -f /etc/plasmalogin.conf.d/90-opd2413-session-switch.conf ]] && command -v pkexec >/dev/null 2>&1; then
+    (pkexec /usr/libexec/opd2413/opd-session-switch clear >/dev/null 2>&1 || true) &
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user unset-environment \
+        WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_SESSION_TYPE QT_QPA_PLATFORM 2>/dev/null || true
+fi
+
 export OPD_GAMEMODE_SESSION=1
 export OPD_GAMEMODE_STATE_DIR="${STATE_DIR}"
+export XDG_CURRENT_DESKTOP=gamescope
+export XDG_SESSION_DESKTOP=gamescope
+export DESKTOP_SESSION=gamescope
+export DISABLE_WEBHELPER_ACQUIRE_RETRY=1
+export SteamDeck=1
+# Bypass Gamescope's Vulkan WSI layer override on Adreno/Turnip + Wine X11 so
+# direct XWayland swapchains do not stall on unsupported format/flip paths.
+export DISABLE_GAMESCOPE_WSI="${DISABLE_GAMESCOPE_WSI:-1}"
 export GAMESCOPE_FORCE_VULKAN_REALTIME=1
+export GAMESCOPE_ZENITY_DISABLE=1
+export GAMESCOPE_DISABLE_ASYNC_FLIPS=1
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
+export vk_xwayland_wait_ready=false
+export STEAM_DISPLAY_REFRESH_LIMITS="${STEAM_DISPLAY_REFRESH_LIMITS:-60,120}"
 export STEAM_MULTIPLE_XWAYLANDS=1
+export STEAM_GAMESCOPE_HDR_SUPPORTED=0
 export STEAM_GAMESCOPE_TEARING_SUPPORTED=1
 export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=1
 export STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1
 export STEAM_GAMESCOPE_NIS_SUPPORTED=1
 export STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1
-export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
-export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
+export STEAM_ENABLE_VOLUME_HANDLER=1
+export STEAM_DISABLE_AUDIO_DEVICE_SWITCHING=1
 export WINE_D3D_CONFIG="${WINE_D3D_CONFIG:-renderer=vulkan}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
 export MESA_GLSL_CACHE_MAX_SIZE="${MESA_GLSL_CACHE_MAX_SIZE:-8G}"
@@ -36,15 +63,33 @@ GS_ARGS=(
     -W 3392 -H 2400
     -w 1696 -h 1200
     -r 120
+    -S fit
     -F sgsr
-    -f -e
+    -e
     --xwayland-count 2
+    --disable-layers
+    --default-touch-mode 4
+    --hide-cursor-delay 3000
+    --debug-focus
 )
 
 if command -v mangoapp >/dev/null 2>&1; then
     GS_ARGS+=(--mangoapp)
+    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=0
+    export STEAM_USE_MANGOAPP=1
+    export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
+    export STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1
+    export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
+    export MANGOHUD_CONFIGFILE="${STATE_DIR}/mangohud-config"
+    [[ -s "$MANGOHUD_CONFIGFILE" ]] || printf 'no_display\n' > "$MANGOHUD_CONFIGFILE"
+else
+    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=1
+    export STEAM_USE_MANGOAPP=0
 fi
+
+printf 'opd-gamemode-session: starting gamescope %s\n' "${GS_ARGS[*]}"
 
 # Keep gamescope itself on the stable system Mesa driver; individual games
 # launched with opd-game opt into ~/.local/share/opd2413-turnip/default.
+ulimit -c 0 2>/dev/null || true
 exec gamescope "${GS_ARGS[@]}" -- /usr/libexec/opd2413/opd-gamemode-steam

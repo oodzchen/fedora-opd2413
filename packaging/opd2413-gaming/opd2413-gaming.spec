@@ -30,16 +30,24 @@ install -D -m 0755 %{srcdir}/bin/opd-game %{buildroot}%{_bindir}/opd-game
 install -D -m 0755 %{srcdir}/bin/opd-power %{buildroot}%{_bindir}/opd-power
 install -D -m 0755 %{srcdir}/bin/steam %{buildroot}%{_bindir}/steam
 install -D -m 0755 %{srcdir}/bin/steamos-session-select %{buildroot}%{_bindir}/steamos-session-select
+install -D -m 0755 %{srcdir}/bin/steamos-priv-write %{buildroot}%{_bindir}/steamos-polkit-helpers/steamos-priv-write
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-bt-sync %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-bt-sync
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-hotkeys %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-hotkeys
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-session %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-session
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-steam %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-steam
+install -D -m 0755 %{srcdir}/libexec/opd-session-switch %{buildroot}%{_libexecdir}/opd2413/opd-session-switch
 install -D -m 0644 %{srcdir}/bluetooth/opd2413-main.conf %{buildroot}%{_sysconfdir}/bluetooth/opd2413-main.conf
 install -D -m 0644 %{srcdir}/systemd-system/bluetooth.service.d/90-opd2413-bluetooth.conf %{buildroot}%{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
 install -D -m 0644 %{srcdir}/wayland-sessions/opd2413-gamemode.desktop %{buildroot}%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
+install -D -m 0644 %{srcdir}/applications/opd2413-return-to-gamemode.desktop %{buildroot}%{_datadir}/applications/opd2413-return-to-gamemode.desktop
+install -D -m 0644 %{srcdir}/autostart/opd2413-session-switch-clear.desktop %{buildroot}%{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop
+install -D -m 0644 %{srcdir}/polkit/org.opd2413.session.policy %{buildroot}%{_datadir}/polkit-1/actions/org.opd2413.session.policy
+install -D -m 0644 %{srcdir}/polkit/60-opd2413-session-switch.rules %{buildroot}%{_datadir}/polkit-1/rules.d/60-opd2413-session-switch.rules
 install -D -m 0644 %{srcdir}/sysctl/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/limits/60-opd2413-gaming.conf %{buildroot}%{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/systemd-user/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/systemd/user.conf.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/udev/60-opd2413-gaming.rules %{buildroot}%{_prefix}/lib/udev/rules.d/60-opd2413-gaming.rules
+install -D -m 0644 %{srcdir}/udev/60-opd2413-xbox-hidraw.rules %{buildroot}%{_prefix}/lib/udev/rules.d/60-opd2413-xbox-hidraw.rules
 install -D -m 0644 %{srcdir}/tmpfiles/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/tmpfiles.d/60-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/environment.d/61-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/environment.d/61-opd2413-gaming.conf
 install -D -m 0644 %{srcdir}/pipewire/pipewire-99-opd2413-gaming-buffers.conf \
@@ -70,6 +78,7 @@ done
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/60-opd2413-gaming.conf >/dev/null 2>&1 || :
 udevadm control --reload >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=devfreq --action=change >/dev/null 2>&1 || :
+udevadm trigger --subsystem-match=hidraw --action=change >/dev/null 2>&1 || :
 for e in binfmt-dispatcher-x86 binfmt-dispatcher-x86_64 FEX-x86 FEX-x86_64; do
     if [ -e "/proc/sys/fs/binfmt_misc/${e}" ]; then
         printf '%s\n' -1 > "/proc/sys/fs/binfmt_misc/${e}" 2>/dev/null || :
@@ -89,18 +98,27 @@ systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 %{_bindir}/opd-power
 %{_bindir}/steam
 %{_bindir}/steamos-session-select
+%dir %{_bindir}/steamos-polkit-helpers
+%{_bindir}/steamos-polkit-helpers/steamos-priv-write
 %dir %{_libexecdir}/opd2413
 %{_libexecdir}/opd2413/opd-gamemode-bt-sync
+%{_libexecdir}/opd2413/opd-gamemode-hotkeys
 %{_libexecdir}/opd2413/opd-gamemode-session
 %{_libexecdir}/opd2413/opd-gamemode-steam
+%{_libexecdir}/opd2413/opd-session-switch
 %config(noreplace) %{_sysconfdir}/bluetooth/opd2413-main.conf
 %dir %{_prefix}/lib/systemd/system/bluetooth.service.d
 %{_prefix}/lib/systemd/system/bluetooth.service.d/90-opd2413-bluetooth.conf
 %{_datadir}/wayland-sessions/opd2413-gamemode.desktop
+%{_datadir}/applications/opd2413-return-to-gamemode.desktop
+%{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop
+%{_datadir}/polkit-1/actions/org.opd2413.session.policy
+%{_datadir}/polkit-1/rules.d/60-opd2413-session-switch.rules
 %{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
 %{_sysconfdir}/security/limits.d/60-opd2413-gaming.conf
 %{_prefix}/lib/systemd/user.conf.d/60-opd2413-gaming.conf
 %{_prefix}/lib/udev/rules.d/60-opd2413-gaming.rules
+%{_prefix}/lib/udev/rules.d/60-opd2413-xbox-hidraw.rules
 %{_prefix}/lib/tmpfiles.d/60-opd2413-gaming.conf
 %{_prefix}/lib/environment.d/61-opd2413-gaming.conf
 %{_datadir}/pipewire/pipewire.conf.d/99-opd2413-gaming-buffers.conf
