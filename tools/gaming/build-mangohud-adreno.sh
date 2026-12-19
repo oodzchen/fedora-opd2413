@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_DIR="${1:-${ROOT}/../Zaviya/external-and-mods/MangoHud}"
 OUT_DIR="${ROOT}/out/mangohud-adreno"
-IMG="localhost/opd2413-builder-mangohud:fc45-v2"
+IMG="localhost/opd2413-builder-mangohud:fc45-v3"
 JOBS="$(nproc --ignore=1)"
 
 if [[ ! -f "${SRC_DIR}/meson.build" ]]; then
@@ -21,11 +21,19 @@ if ! podman image exists "${IMG}"; then
     echo "==> Building cached Fedora 45 MangoHud builder image (${IMG})..."
     TMP_DF="$(mktemp -d)"
     trap 'rm -rf "$TMP_DF"' EXIT
-    if podman image exists "localhost/opd2413-builder-mangohud:fc45"; then
+    if podman image exists "localhost/opd2413-builder-mangohud:fc45-v2"; then
+        cat > "${TMP_DF}/Containerfile" <<'EOF'
+FROM localhost/opd2413-builder-mangohud:fc45-v2
+RUN dnf --disablerepo='*' --enablerepo=fedora --enablerepo=updates install -y \
+        glfw-devel \
+    && dnf clean all
+EOF
+    elif podman image exists "localhost/opd2413-builder-mangohud:fc45"; then
         cat > "${TMP_DF}/Containerfile" <<'EOF'
 FROM localhost/opd2413-builder-mangohud:fc45
 RUN dnf --disablerepo='*' --enablerepo=fedora --enablerepo=updates install -y \
         libstdc++-static \
+        glfw-devel \
     && dnf clean all
 EOF
     else
@@ -35,7 +43,7 @@ RUN dnf --disablerepo='*' --enablerepo=fedora --enablerepo=updates install -y \
         gcc gcc-c++ libstdc++-static meson ninja-build pkgconf-pkg-config git cmake \
         python3 python3-mako glslang \
         wayland-devel wayland-protocols-devel libxkbcommon-devel \
-        libX11-devel dbus-devel libdrm-devel \
+        libX11-devel dbus-devel libdrm-devel glfw-devel \
         vulkan-headers vulkan-loader-devel \
         mesa-libGL-devel mesa-libEGL-devel \
         nlohmann-json-devel \
@@ -91,6 +99,267 @@ cp -a "${SRC_DIR}" "${OUT_DIR}/src"
 mkdir -p "${OUT_DIR}/src/subprojects/packagecache" "${OUT_DIR}/build" "${OUT_DIR}/stage"
 cp -a "${PCACHE}/." "${OUT_DIR}/src/subprojects/packagecache/"
 
+echo "==> Applying minimal OPD2413 Adreno/SM8750 mangoapp patches to build copy..."
+python3 - "${OUT_DIR}/src" <<'PYEOF'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+
+
+def patch_exact(rel_path: str, old: str, new: str, label: str) -> None:
+    p = root / rel_path
+    text = p.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f"patch {label} ({rel_path}): expected 1 match, got {count}")
+    p.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+# 1. mangoapp GL renderer vendorID detection for Adreno / Qualcomm (0x5143)
+patch_exact(
+    "src/app/main.cpp",
+    """        } else if (deviceName.find("Intel") != std::string::npos) {
+            vendorID = 0x8086;
+        } else {""",
+    """        } else if (deviceName.find("Intel") != std::string::npos) {
+            vendorID = 0x8086;
+        } else if (deviceName.find("Adreno") != std::string::npos
+        || deviceName.find("Qualcomm") != std::string::npos
+        || deviceName.find("FD") != std::string::npos) {
+            vendorID = 0x5143;
+        } else {""",
+    "mangoapp-adreno-vendorid",
+)
+
+# 2. Skip transient/unreadable fdinfo directories/entries (ArmadaOS 0007)
+patch_exact(
+    "src/gpu_fdinfo.cpp",
+    """    for (const auto& entry : fs::directory_iterator(path)) {
+        auto fd_path = entry.path().string();
+        auto file = std::ifstream(fd_path);""",
+    """    try {
+    for (const auto& entry : fs::directory_iterator(path)) {
+        auto fd_path = entry.path().string();
+        auto file = std::ifstream(fd_path);""",
+    "fdinfo-try-open",
+)
+patch_exact(
+    "src/gpu_fdinfo.cpp",
+    """        client_ids.insert(client_id);
+        open_fdinfo_fd(fd_path);
+    }
+
+    SPDLOG_TRACE(""",
+    """        client_ids.insert(client_id);
+        open_fdinfo_fd(fd_path);
+    }
+    } catch (const fs::filesystem_error& ex) {
+        SPDLOG_DEBUG("fdinfo scan skipped {}: {}", dir, ex.what());
+    }
+
+    SPDLOG_TRACE(""",
+    "fdinfo-catch-close",
+)
+
+# 3. SM8750 qcom-battmgr-bat support (type==Battery, capacity, time_to_empty_avg)
+patch_exact(
+    "src/battery.cpp",
+    """void BatteryStats::numBattery() {
+    int batteryCount = 0;
+    if (!fs::exists("/sys/class/power_supply/")) {
+         batteryCount = 0;
+    }
+    fs::path path("/sys/class/power_supply/");
+    for (auto& p : fs::directory_iterator(path)) {
+        string fileName = p.path().filename();
+        string lower = fileName;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return std::tolower(c); });
+
+        if (lower == "battery" || lower.compare(0, 3, "bat") == 0) {
+            battPath[batteryCount] = p.path();
+            batteryCount += 1;
+        }
+    }
+    batt_count = batteryCount;
+    batt_check = true;
+}""",
+    """void BatteryStats::numBattery() {
+    int batteryCount = 0;
+    const int maxBatt = static_cast<int>(sizeof(battPath) / sizeof(battPath[0]));
+    fs::path path("/sys/class/power_supply/");
+    if (fs::exists(path)) {
+        for (auto& p : fs::directory_iterator(path)) {
+            if (batteryCount >= maxBatt)
+                break;
+            if (!p.is_directory())
+                continue;
+            string fileName = p.path().filename();
+            string lower = fileName;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                [](unsigned char c) { return std::tolower(c); });
+
+            bool isBattery = (lower == "battery" || lower.compare(0, 3, "bat") == 0);
+            if (!isBattery) {
+                std::ifstream typeFile((p.path() / "type").string());
+                string type;
+                if (std::getline(typeFile, type) && type == "Battery")
+                    isBattery = true;
+            }
+            if (isBattery) {
+                battPath[batteryCount] = p.path();
+                batteryCount += 1;
+            }
+        }
+    }
+    batt_count = batteryCount;
+    batt_check = true;
+}""",
+    "battery-num-qcom",
+)
+patch_exact(
+    "src/battery.cpp",
+    """        string capacity = syspath + "/capacity";
+
+        if (fs::exists(charge_now)) {""",
+    """        string capacity = syspath + "/capacity";
+
+        if (batt_count == 1 && fs::exists(capacity)) {
+            std::ifstream input(capacity);
+            std::string line;
+            if (std::getline(input, line)) {
+                return std::clamp(stof(line), 0.0f, 100.0f);
+            }
+        }
+
+        if (fs::exists(charge_now)) {""",
+    "battery-prefer-capacity",
+)
+patch_exact(
+    "src/battery.cpp",
+    """        string power_now = syspath + "/power_now";
+
+        if (fs::exists(current_now)) {""",
+    """        string power_now = syspath + "/power_now";
+        string time_to_empty = syspath + "/time_to_empty_avg";
+
+        if (fs::exists(time_to_empty)) {
+            std::ifstream input(time_to_empty);
+            std::string line;
+            if (std::getline(input, line)) {
+                float secs = stof(line);
+                if (secs > 0.0f)
+                    return secs / 3600.0f;
+            }
+        }
+
+        if (fs::exists(current_now)) {""",
+    "battery-time-to-empty",
+)
+
+# 4. SM8750 cpu_*_*_*_thermal and ddr_thermal sensor matching
+patch_exact(
+    "src/cpu.cpp",
+    '        } else if (std::regex_match(name, match, std::regex("cpu\\\\d*_thermal"))) {',
+    '        } else if (std::regex_match(name, match, std::regex("cpu\\\\d*_thermal")) || std::regex_match(name, match, std::regex("cpu_[0-9]+_[0-9]+_[0-9]+_thermal"))) {',
+    "cpu-sm8750-thermal",
+)
+patch_exact(
+    "src/memory.cpp",
+    '            if (read_line(path + dir + "/name") == "spd5118")',
+    '            const auto name = read_line(path + dir + "/name");\n            if (name == "spd5118" || name == "ddr_thermal")',
+    "memory-ddr-thermal",
+)
+
+# 5. Hide unavailable fan/power/voltage on msm_dpu (ArmadaOS 0010/0012)
+patch_exact(
+    "src/gpu_fdinfo.h",
+    """    void pause()
+    {
+        paused = true;""",
+    """    bool has_fan() const
+    {
+        if (module != "msm_dpu" && module != "msm_drm" && module != "msm")
+            return true;
+        const auto sensor = hwmon_sensors.find("fan_speed");
+        return sensor != hwmon_sensors.end() && sensor->second.stream.is_open();
+    }
+
+    bool has_power() const
+    {
+        if (module != "msm_dpu" && module != "msm_drm" && module != "msm")
+            return true;
+        const auto power = hwmon_sensors.find("power");
+        if (power != hwmon_sensors.end() && power->second.stream.is_open())
+            return true;
+        const auto energy = hwmon_sensors.find("energy");
+        return energy != hwmon_sensors.end() && energy->second.stream.is_open();
+    }
+
+    bool has_voltage() const
+    {
+        if (module != "msm_dpu" && module != "msm_drm" && module != "msm")
+            return true;
+        const auto voltage = hwmon_sensors.find("voltage");
+        return voltage != hwmon_sensors.end() && voltage->second.stream.is_open();
+    }
+
+    void pause()
+    {
+        paused = true;""",
+    "gpu-fdinfo-has-sensors",
+)
+patch_exact(
+    "src/gpu.h",
+    """        bool is_apu() {
+            if (amdgpu)
+                return amdgpu->is_apu;
+            else
+                return false;
+        }""",
+    """        bool is_apu() {
+            if (amdgpu)
+                return amdgpu->is_apu;
+            else
+                return false;
+        }
+
+        bool has_fan() const {
+            return !fdinfo || fdinfo->has_fan();
+        }
+
+        bool has_power() const {
+            return !fdinfo || fdinfo->has_power();
+        }
+
+        bool has_voltage() const {
+            return !fdinfo || fdinfo->has_voltage();
+        }""",
+    "gpu-has-sensors",
+)
+patch_exact(
+    "src/hud_elements.cpp",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_fan] && !gpu->is_apu()){",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_fan] && !gpu->is_apu() && gpu->has_fan()){",
+    "hud-hide-gpu-fan",
+)
+patch_exact(
+    "src/hud_elements.cpp",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_power]) {",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_power] && gpu->has_power()) {",
+    "hud-hide-gpu-power",
+)
+patch_exact(
+    "src/hud_elements.cpp",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_voltage]) {",
+    "if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_voltage] && gpu->has_voltage()) {",
+    "hud-hide-gpu-voltage",
+)
+
+print("  applied all 5 OPD2413 MangoHud/mangoapp patches successfully")
+PYEOF
+
 podman run --rm \
     --security-opt label=disable \
     -v "${OUT_DIR}:/work:rw" \
@@ -109,6 +378,7 @@ podman run --rm \
             -Dwith_x11=enabled \
             -Dwith_wayland=enabled \
             -Dwith_dbus=enabled \
+            -Dmangoapp=true \
             -Dwith_server=false \
             -Dwith_mangohud_next=false \
             -Dmangoplot=disabled \
@@ -128,6 +398,12 @@ for f in libMangoHud.so libMangoHud_shim.so libMangoHud_opengl.so; do
         install -m 0755 "${OUT_DIR}/stage/usr/lib64/${f}" "${LIB_DST}/${f}"
     fi
 done
+
+if [[ ! -f "${OUT_DIR}/stage/usr/bin/mangoapp" ]]; then
+    echo "build-mangohud-adreno: staged mangoapp binary missing" >&2
+    exit 1
+fi
+install -m 0755 "${OUT_DIR}/stage/usr/bin/mangoapp" "${BIN_DST}/mangoapp"
 
 cat > "${LAYER_DST}/MangoHud.aarch64.json" <<EOF
 {
@@ -177,6 +453,11 @@ exec env MANGOHUD=1 "\$@"
 EOF
 chmod 0755 "${BIN_DST}/mangohud"
 
-echo "==> Verifying host ldd resolution:"
+echo "==> Verifying host ldd resolution and Adreno symbols:"
 ldd "${LIB_DST}/libMangoHud.so" | grep "not found" && exit 1 || echo "  libMangoHud.so: all host deps OK"
-echo "==> Done! Installed to ${LIB_DST}"
+ldd "${BIN_DST}/mangoapp" | grep "not found" && exit 1 || echo "  mangoapp: all host deps OK"
+MANGOAPP_STRINGS="$(strings "${BIN_DST}/mangoapp")"
+grep -q "msm_dpu" <<<"${MANGOAPP_STRINGS}" || { echo "mangoapp missing msm_dpu symbol" >&2; exit 1; }
+grep -q "adreno: probing platform GPU sysfs" <<<"${MANGOAPP_STRINGS}" || { echo "mangoapp missing adreno probe string" >&2; exit 1; }
+echo "  mangoapp: Adreno msm_dpu symbols OK"
+echo "==> Done! Installed to ${LIB_DST} and ${BIN_DST}/mangoapp"

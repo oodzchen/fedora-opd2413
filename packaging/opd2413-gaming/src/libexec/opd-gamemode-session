@@ -34,13 +34,28 @@ export DISABLE_GAMESCOPE_WSI="${DISABLE_GAMESCOPE_WSI:-1}"
 export GAMESCOPE_FORCE_VULKAN_REALTIME=1
 export GAMESCOPE_ZENITY_DISABLE=1
 export GAMESCOPE_DISABLE_ASYNC_FLIPS=1
+# Force Vulkan full composition on OPD2413: stock gamescope-3.16.31 treats
+# --disable-layers as a no-op and lacks Zaviya's scaled-layer0 / multi-primary
+# libliftoff guards, causing MSM DPU12 QSEED/UBWC wavy-stripe corruption behind
+# the unscaled mangoapp overlay.
+export OPD_GAMEMODE_FORCE_COMPOSITION="${OPD_GAMEMODE_FORCE_COMPOSITION:-1}"
 export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
 export vk_xwayland_wait_ready=false
-export STEAM_DISPLAY_REFRESH_LIMITS="${STEAM_DISPLAY_REFRESH_LIMITS:-60,120}"
+# Expose only controls that actually work on OPD2413 (fixed 120 Hz DSI-1, no
+# async KMS flips, no RADV VRS). Users may opt in to refresh limits explicitly
+# via OPD_GAMEMODE_REFRESH_LIMITS if a patched gamescope/panel is installed.
+if [[ -n "${OPD_GAMEMODE_REFRESH_LIMITS:-}" ]]; then
+    export STEAM_DISPLAY_REFRESH_LIMITS="${OPD_GAMEMODE_REFRESH_LIMITS}"
+else
+    unset STEAM_DISPLAY_REFRESH_LIMITS || true
+fi
 export STEAM_MULTIPLE_XWAYLANDS=1
 export STEAM_GAMESCOPE_HDR_SUPPORTED=0
-export STEAM_GAMESCOPE_TEARING_SUPPORTED=1
-export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=1
+export STEAM_GAMESCOPE_VRR_SUPPORTED=0
+export STEAM_GAMESCOPE_TEARING_SUPPORTED=0
+export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=0
+export STEAM_GAMESCOPE_DYNAMIC_REFRESH_IN_STEAM_SUPPORTED=0
+export STEAM_USE_DYNAMIC_VRS=0
 export STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1
 export STEAM_GAMESCOPE_NIS_SUPPORTED=1
 export STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1
@@ -67,13 +82,25 @@ GS_ARGS=(
     -F sgsr
     -e
     --xwayland-count 2
-    --disable-layers
     --default-touch-mode 4
     --hide-cursor-delay 3000
     --debug-focus
 )
 
+if [[ "${OPD_GAMEMODE_FORCE_COMPOSITION}" == "1" ]]; then
+    GS_ARGS+=(--force-composition)
+fi
+
+# Prefer user-installed Adreno v0.8.4 mangoapp in ~/.local/bin over Fedora's stock binary.
+if [[ -d "${HOME}/.local/bin" ]]; then
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) export PATH="${HOME}/.local/bin:${PATH}" ;;
+    esac
+fi
+
 if command -v mangoapp >/dev/null 2>&1; then
+    printf 'opd-gamemode-session: mangoapp=%s\n' "$(command -v mangoapp)"
     GS_ARGS+=(--mangoapp)
     export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=0
     export STEAM_USE_MANGOAPP=1

@@ -588,12 +588,50 @@ def _find_steam_window(x11, dpy, root):
     return target
 
 
+_X11_INIT_LOCK = threading.Lock()
+_X11_LIB = None
+
+
+def _load_x11():
+    global _X11_LIB
+    with _X11_INIT_LOCK:
+        if _X11_LIB is not None:
+            return _X11_LIB
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XInitThreads.argtypes = []
+        x11.XInitThreads.restype = ctypes.c_int
+        x11.XInitThreads()
+        _X11_LIB = x11
+        return x11
+
+
+class _XPropertyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("atom", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("state", ctypes.c_int),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xproperty", _XPropertyEvent),
+        ("_pad", ctypes.c_long * 24),  # 192 bytes on LP64
+    ]
+
+
 def trigger_steam_qam(qam=True):
     display_name = os.environ.get("DISPLAY", "")
     if not display_name:
         return False
     try:
-        x11 = ctypes.CDLL("libX11.so.6")
+        x11 = _load_x11()
     except OSError as exc:
         print(f"opd-gamemode-hotkeys: libX11 unavailable: {exc}", file=sys.stderr)
         return False
@@ -692,6 +730,220 @@ def trigger_steam_qam(qam=True):
         return True
     finally:
         x11.XCloseDisplay(dpy)
+
+
+class CompositeForceGuard:
+    """Re-enforces GAMESCOPE_COMPOSITE_FORCE=1 if Steam resets it to 0.
+
+    Steam's CGamescopeController writes GAMESCOPE_COMPOSITE_FORCE=0 after
+    startup, overriding gamescope's --force-composition CLI flag and letting
+    stock gamescope-3.16.31 hand scaled UBWC Layer 0 to MSM DPU12 hardware
+    planes via libliftoff.
+    """
+
+    _XA_CARDINAL = 6
+    _PROP_MODE_REPLACE = 0
+    _PROPERTY_CHANGE_MASK = 1 << 22
+    _PROPERTY_NOTIFY = 28
+
+    def __init__(self, display_name=None, enabled=None):
+        self._display_name = (
+            os.environ.get("DISPLAY", "").strip()
+            if display_name is None
+            else display_name.strip()
+        )
+        if enabled is None:
+            enabled = os.environ.get("OPD_GAMEMODE_FORCE_COMPOSITION", "1").strip() != "0"
+        self._enabled = bool(enabled) and bool(self._display_name)
+        self._stop_event = threading.Event()
+        self._thread = None
+
+    @property
+    def enabled(self):
+        return self._enabled
+
+    def start(self):
+        if not self._enabled:
+            return
+        self._thread = threading.Thread(target=self._run, name="opd-comp-guard", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _configure_x11(self, x11):
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x11.XConnectionNumber.restype = ctypes.c_int
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XPending.restype = ctypes.c_int
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+
+    def _read_prop(self, x11, dpy, root, atom):
+        actual_type = ctypes.c_ulong()
+        actual_fmt = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        bytes_after = ctypes.c_ulong()
+        prop_ptr = ctypes.c_void_p()
+        rc = x11.XGetWindowProperty(
+            dpy,
+            root,
+            atom,
+            0,
+            1,
+            0,
+            0,  # AnyPropertyType
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_fmt),
+            ctypes.byref(nitems),
+            ctypes.byref(bytes_after),
+            ctypes.byref(prop_ptr),
+        )
+        if rc != 0:
+            return None
+        if not prop_ptr.value:
+            return None
+        try:
+            if actual_fmt.value == 32 and nitems.value >= 1:
+                return int(ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong))[0])
+            return None
+        finally:
+            x11.XFree(prop_ptr)
+
+    def _set_prop_one(self, x11, dpy, root, atom):
+        val = ctypes.c_ulong(1)
+        x11.XChangeProperty(
+            dpy,
+            root,
+            atom,
+            self._XA_CARDINAL,
+            32,
+            self._PROP_MODE_REPLACE,
+            ctypes.byref(val),
+            1,
+        )
+        x11.XFlush(dpy)
+
+    def _open_display(self, x11):
+        deadline = time.monotonic() + 10.0
+        encoded = self._display_name.encode("utf-8")
+        while RUNNING and not self._stop_event.is_set():
+            dpy = x11.XOpenDisplay(encoded)
+            if dpy:
+                return dpy
+            if time.monotonic() >= deadline:
+                return None
+            self._stop_event.wait(0.25)
+        return None
+
+    def _run(self):
+        try:
+            x11 = _load_x11()
+            self._configure_x11(x11)
+        except OSError as exc:
+            print(
+                f"opd-gamemode-hotkeys: composite guard libX11 unavailable: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
+        dpy = self._open_display(x11)
+        if not dpy:
+            if RUNNING and not self._stop_event.is_set():
+                print(
+                    f"opd-gamemode-hotkeys: composite guard failed to open DISPLAY={self._display_name}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return
+
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            atom = x11.XInternAtom(dpy, b"GAMESCOPE_COMPOSITE_FORCE", 0)
+            if not atom:
+                return
+            x11.XSelectInput(dpy, root, self._PROPERTY_CHANGE_MASK)
+            cur = self._read_prop(x11, dpy, root, atom)
+            if cur != 1:
+                self._set_prop_one(x11, dpy, root, atom)
+                print(
+                    "opd-gamemode-hotkeys: enforced GAMESCOPE_COMPOSITE_FORCE=1 (initial)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            fd = x11.XConnectionNumber(dpy)
+            ev = _XEvent()
+            while RUNNING and not self._stop_event.is_set():
+                try:
+                    readable, _, _ = select.select([fd], [], [], 0.25)
+                except (InterruptedError, OSError, ValueError):
+                    if not RUNNING or self._stop_event.is_set():
+                        break
+                    continue
+                if not readable:
+                    continue
+                while RUNNING and not self._stop_event.is_set() and x11.XPending(dpy) > 0:
+                    x11.XNextEvent(dpy, ctypes.byref(ev))
+                    if (
+                        ev.xproperty.type == self._PROPERTY_NOTIFY
+                        and ev.xproperty.atom == atom
+                    ):
+                        prev = self._read_prop(x11, dpy, root, atom)
+                        if prev != 1:
+                            self._set_prop_one(x11, dpy, root, atom)
+                            print(
+                                f"opd-gamemode-hotkeys: enforced GAMESCOPE_COMPOSITE_FORCE=1 (overrode client value {prev})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+        except Exception as exc:
+            print(
+                f"opd-gamemode-hotkeys: composite guard stopped: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finally:
+            try:
+                x11.XCloseDisplay(dpy)
+            except Exception:
+                pass
 
 
 class VolumeFeedbackMonitor:
@@ -899,6 +1151,8 @@ def run_daemon():
 
     vol_mon = VolumeFeedbackMonitor()
     vol_mon.start()
+    comp_guard = CompositeForceGuard()
+    comp_guard.start()
     touch_sock = _connect_touch_socket()
     touch_buf = b""
 
@@ -1055,6 +1309,7 @@ def run_daemon():
             except OSError:
                 pass
         vol_mon.stop()
+        comp_guard.stop()
         _restore_muted_volume_on_exit()
         _cleanup_chime()
         sock.close()

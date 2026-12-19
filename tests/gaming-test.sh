@@ -350,9 +350,40 @@ grep -q '^export GAMESCOPE_ZENITY_DISABLE=1$' "${GAMEMODE_SESSION}"
 grep -q '^export SteamDeck=1$' "${GAMEMODE_SESSION}"
 grep -q '^export DISABLE_WEBHELPER_ACQUIRE_RETRY=1$' "${GAMEMODE_SESSION}"
 grep -q '^export STEAM_GAMESCOPE_HDR_SUPPORTED=0$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_GAMESCOPE_VRR_SUPPORTED=0$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_GAMESCOPE_TEARING_SUPPORTED=0$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=0$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_GAMESCOPE_DYNAMIC_REFRESH_IN_STEAM_SUPPORTED=0$' "${GAMEMODE_SESSION}"
+grep -q '^export STEAM_USE_DYNAMIC_VRS=0$' "${GAMEMODE_SESSION}"
+grep -q 'unset STEAM_DISPLAY_REFRESH_LIMITS' "${GAMEMODE_SESSION}"
 grep -q 'STEAM_USE_MANGOAPP=1' "${GAMEMODE_SESSION}"
+grep -q '\${HOME}/\.local/bin' "${GAMEMODE_SESSION}"
+test "$(grep -n '\${HOME}/\.local/bin' "${GAMEMODE_SESSION}" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'command -v mangoapp' "${GAMEMODE_SESSION}" | head -n1 | cut -d: -f1)"
+bash -n "${ROOT}/tools/gaming/build-mangohud-adreno.sh"
 grep -q 'systemctl --user unset-environment' "${GAMEMODE_SESSION}"
-grep -q -- '--disable-layers' "${GAMEMODE_SESSION}"
+grep -q '^export OPD_GAMEMODE_FORCE_COMPOSITION="\${OPD_GAMEMODE_FORCE_COMPOSITION:-1}"$' "${GAMEMODE_SESSION}"
+grep -q 'GS_ARGS+=(--force-composition)' "${GAMEMODE_SESSION}"
+! awk '/^GS_ARGS=\(/,/^\)/' "${GAMEMODE_SESSION}" | grep -q -E '(^|[[:space:]])--disable-layers([[:space:]]|$)'
+grep -q 'CompositeForceGuard' "${GAMEMODE_HOTKEYS}"
+grep -q 'GAMESCOPE_COMPOSITE_FORCE' "${GAMEMODE_HOTKEYS}"
+python3 -m py_compile "${GAMEMODE_HOTKEYS}"
+python3 - "${GAMEMODE_HOTKEYS}" <<'PYEOF'
+import importlib.machinery, importlib.util, os, sys
+path = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("opd_hotkeys_test", path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+os.environ["DISPLAY"] = ":99"
+os.environ["OPD_GAMEMODE_FORCE_COMPOSITION"] = "0"
+g = mod.CompositeForceGuard()
+assert not g.enabled, "CompositeForceGuard must disable when OPD_GAMEMODE_FORCE_COMPOSITION=0"
+os.environ["OPD_GAMEMODE_FORCE_COMPOSITION"] = "1"
+g2 = mod.CompositeForceGuard()
+assert g2.enabled, "CompositeForceGuard must enable when OPD_GAMEMODE_FORCE_COMPOSITION=1 and DISPLAY is set"
+g3 = mod.CompositeForceGuard(display_name="")
+assert not g3.enabled, "CompositeForceGuard must disable when DISPLAY is empty"
+PYEOF
 grep -q -- '--debug-focus' "${GAMEMODE_SESSION}"
 grep -q -- '-S fit' "${GAMEMODE_SESSION}"
 grep -q '^export STEAM_ENABLE_VOLUME_HANDLER=1$' "${GAMEMODE_SESSION}"

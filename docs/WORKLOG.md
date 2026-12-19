@@ -3591,6 +3591,39 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   2. `session.log` 记录 `opd-gamemode-hotkeys: volume monitor connected (vol=0.67)` 及多轮静音还原、连续音量加减的 `volume chime` 触发；用户确认音量提示音、UI 缩放、静音 OSD 图标与右边缘左滑快捷菜单均正常（`真机通过`）。
   3. **新发现（待后续按需补齐）**：经右侧快捷菜单开启的性能浮层调用的是 Fedora 原版 `mangohud-0.8.3~rc1-4.fc45` 的 `/usr/bin/mangoapp`（非 `~/.local` 自编 Adreno `v0.8.4` `libMangoHud.so`），缺少高通主线 `msm_dpu` GPU 与 `qcom-battmgr-bat` 电池适配（`session.log` 见 `No battery found`、`Failed to initialize CPU power data`、`Unknown option 'nis_steam_sharpness'`），且高档位下触发 `imgui.cpp:10783` 空 ID 断言崩溃并被 `gamescopereaper` 反复重启。后续可开启 `-Dmangoapp=true` 编译 `~/.local/bin/mangoapp` 并置入 Game Mode `PATH` 头部解决。
 
+### `0.1-25` 自编 Adreno `v0.8.4` `mangoapp` 与禁用未打通快捷菜单开关（`2026-12-19`，预期与判据）
+
+- **改动范围与预期：**
+  1. [tools/gaming/build-mangohud-adreno.sh](../tools/gaming/build-mangohud-adreno.sh)：升级容器镜像至 `localhost/opd2413-builder-mangohud:fc45-v3`（含 `glfw-devel`），开启 `-Dmangoapp=true` 产出并安装 `~/.local/bin/mangoapp`（零侵入 Fedora 原版 `/usr/bin/mangoapp`），在临时构建副本 `out/mangohud-adreno/src`（不改 `../Zaviya`）打入 5 项最小补丁：`src/app/main.cpp` 识别 Adreno/Qualcomm/FD 为 `vendorID = 0x5143`、`src/gpu_fdinfo.cpp` 容错跳过瞬态不可读 `fdinfo`、`src/battery.cpp` 适配 SM8750 `qcom-battmgr-bat`（`type == "Battery"` / 单电池优先 `capacity` / `time_to_empty_avg`）、`src/cpu.cpp` & `src/memory.cpp` 匹配 `cpu_*_*_*_thermal` / `ddr_thermal`、`src/gpu_fdinfo.h` & `src/gpu.h` & `src/hud_elements.cpp` 在 `msm_dpu` 无对应 hwmon 时隐藏无意义的 GPU 风扇/功耗/电压项。同步修正安装后 `strings` 断言以避开 `pipefail` + `grep -q` 的 `SIGPIPE`。
+  2. [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：
+     - 在检测 `command -v mangoapp` 前将 `${HOME}/.local/bin` 置入 `PATH` 最前并打印 `opd-gamemode-session: mangoapp=...`，确保 `gamescope --mangoapp` 自动优先拉起 Adreno `v0.8.4` `~/.local/bin/mangoapp`。
+     - 显式禁用本机未打通的 Steam 快捷菜单性能开关：`STEAM_GAMESCOPE_HDR_SUPPORTED=0`、`STEAM_GAMESCOPE_VRR_SUPPORTED=0`、`STEAM_GAMESCOPE_TEARING_SUPPORTED=0`、`STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=0`、`STEAM_GAMESCOPE_DYNAMIC_REFRESH_IN_STEAM_SUPPORTED=0`、`STEAM_USE_DYNAMIC_VRS=0`，并移除默认假 `STEAM_DISPLAY_REFRESH_LIMITS=60,120`（仅在显式设 `OPD_GAMEMODE_REFRESH_LIMITS` 时透传，否则 `unset STEAM_DISPLAY_REFRESH_LIMITS`）。保留已打通的 `STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1`、`STEAM_GAMESCOPE_NIS_SUPPORTED=1`、`STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1`、`STEAM_USE_MANGOAPP=1`、`STEAM_ENABLE_VOLUME_HANDLER=1`。
+  3. [tests/gaming-test.sh](../tests/gaming-test.sh)：补充上述禁用开关、`unset STEAM_DISPLAY_REFRESH_LIMITS`、`${HOME}/.local/bin` 前置 `PATH` 顺序及 `build-mangohud-adreno.sh` 语法检查断言。
+- **离线验证与装机结果（`2026-12-19`，`离线通过` + 无头 `mangoapp` 与装机验收通过，待用户真机复测）：**
+  1. 编译安装 `~/.local/bin/mangoapp` 与更新 `~/.local/lib/opd2413-mangohud/libMangoHud*.so`（`[115/115]` 全通过，`ldd` 零缺失库，二进制含 `Adreno`、`msm_dpu`、`gpuss`、`adreno: probing platform GPU sysfs for {}`）。
+  2. 无头 `gamescope --backend headless -W 1920 -H 1080 -w 1280 -h 720 -r 120 -e --xwayland-count 2 --disable-layers --mangoapp` 实测 `~/.local/bin/mangoapp` + `vkcube --c 90`（`MANGOHUD_LOG_LEVEL=debug`，启用 4 档全指标）：精确输出 `mangoapp deviceName: Adreno (TM) 830`、`adreno: probing platform GPU sysfs for msm_dpu`、`adreno: clock found at /sys/class/devfreq/3d00000.gpu/cur_freq`、`qualcomm: GPU temp sensor found at /sys/class/hwmon/hwmon23..30/temp1_input (gpuss0..7_thermal)` 及实时 `core = 443, temp = 38/37/36`；零 `Assertion`、零 `reaper` 重启、零 `No battery found`。
+  3. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过（`PASS: opd2413-gaming offline tests`）。
+  4. 构建并升级安装 `opd2413-gaming-0.1-25.noarch.rpm`（SHA-256 `7a28ab5ddba691d8f4b9e3895083030fa7d0d6c0e8ffd6fe2eae5102b8353830`）：`rpm -q opd2413-gaming` 为 `0.1-25.noarch`、`sudo rpm -V opd2413-gaming mangohud` 零输出、`opd2413-gamemode-touch.socket` `enabled`/`active` 且桌面态 `service` `inactive`、`pkexec /usr/libexec/opd2413/opd-session-switch status` 为 `none`、`/etc/plasmalogin.conf.d/` 仅含原 `50-autologin.conf`、`getenforce = Enforcing` 且 `sudo ausearch -m avc -ts recent` 为 `<no matches>`、`sudo filefrag -v /boot/efi/KSHIM.CHO` 为 `1 extent found`。暂未提交 Git，待用户真机复测通过后提交。
+- **真机实测结果（`2026-12-19` `09:59–10:00`，`真机失败`）：**
+  1. 进入 Game Mode 后**仅**顶层性能浮层（自编 `mangoapp`）渲染清晰且可见实时 GPU 数据，其后 Steam UI 全部变成彩色波浪条纹，操作与音量提示音正常，需重启退出。
+  2. **根因取证**：
+     - Fedora 原版 `gamescope-3.16.31-1.fc45` 中 `--disable-layers` 为无效空选项（`drm_prepare_basic` 已移除、`drm->bUseLiftoff` 恒为 `true`），且缺少 `Zaviya` 的 `!bLayer0ScreenSize` 全合成保护及 Armada `0020-libliftoff-fix-multiple-primary-plane-stacking.patch`（`/dev/dri/card1` 暴露 3 个 `Primary` + 5 个 `Overlay` 平面，均广告 UBWC `0x500000000000001` 与 `LINEAR`）。
+     - `0.1-25` 启动时自编 `mangoapp` 立即以 `level 2`（`horizontal`、`3392x2400` 1:1 未缩放）稳定存活，Steam 将滤镜设为 `1`（Linear）并在 `09:59:43` 写入 `GAMESCOPE_COMPOSITE_FORCE=0`（`steamui_system.txt:2313`）。`bNeedsFullComposite` 落回 `false` 后，`libliftoff` 将缩放的底层 Steam（`1920x1080 -> 3392x1908` UBWC，触发 MSM DPU12 QSEED 缩放与 >2560px 双 SSPP 切分）与 1:1 的 `mangoapp` 分面直出，造成底层波浪条纹花屏。
+
+### `0.1-26` 强制 Vulkan 全合成并守护 `GAMESCOPE_COMPOSITE_FORCE=1`（`2026-12-19`，预期与判据）
+
+- **改动范围与预期（仅改一个变量：合成路径；不动 `mangoapp` 与 `0.1-25` QAM 开关）：**
+  1. [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：新增 `export OPD_GAMEMODE_FORCE_COMPOSITION="${OPD_GAMEMODE_FORCE_COMPOSITION:-1}"`；从 `GS_ARGS` 移除无效的 `--disable-layers`，在 `OPD_GAMEMODE_FORCE_COMPOSITION=1` 时显式追加 `--force-composition`（对齐 `Zaviya` SM8750 基线）。
+  2. [opd-gamemode-hotkeys](../packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys)：增加线程安全 `_load_x11()`（首次加载调用 `XInitThreads()`）与事件驱动守护线程 `CompositeForceGuard`（`OPD_GAMEMODE_FORCE_COMPOSITION=0` 时禁用）；严格按 aarch64 LP64 Xlib ABI 使用 `ctypes.c_ulong` 读写 `GAMESCOPE_COMPOSITE_FORCE`（`format=32`）及 `192` 字节 `_XEvent` union，仅在值 `!= 1` 时写回 `1` 并 `XFlush`，零回声循环。
+  3. [tests/gaming-test.sh](../tests/gaming-test.sh)：将 `--disable-layers` 断言替换为 `OPD_GAMEMODE_FORCE_COMPOSITION` / `--force-composition` / 反查 `--disable-layers`、`CompositeForceGuard` 存在性、`py_compile` 以及 `=0`/空 `DISPLAY` 禁用单测。
+- **离线验证与装机结果（`2026-12-19`，`离线通过` + 无头截屏与装机验收通过，待用户真机复测）：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 全通过（`PASS: opd2413-gaming offline tests`）。
+  2. 无头 Fedora `gamescope-3.16.31` 端到端验证（`-W 3392 -H 2400 -w 1696 -h 1200 -r 120 -S fit -F sgsr --xwayland-count 2 --force-composition --mangoapp` + `1920x1080` `glxgears`）：模拟 Steam 写入 `GAMESCOPE_COMPOSITE_FORCE=0` 及移除属性后均在 `0.4 s` 内被拉回 `1`（日志精确触发 `initial` / `overrode client value 0` / `overrode client value None` 共 3 次，零循环）；抓取 `type=3` 全合成截图确认 `glxgears` 与自编 `mangoapp`（`GPU 4% | CPU 10% | RAM 5.9GiB | BATT 53% | FPS 120`）均清晰无条纹。
+  3. 构建并升级安装 `opd2413-gaming-0.1-26.noarch.rpm`（SHA-256 `385ff8ce69e86e8e21143091b0efee80f6e4eb2cb3a4dfed33f85ad36c0ea8eb`）：`rpm -q opd2413-gaming` 为 `0.1-26.noarch`、`sudo rpm -V opd2413-gaming mangohud` 零输出、`opd2413-gamemode-touch.socket` `enabled`/`active`（桌面态 `service` `inactive`）、`pkexec /usr/libexec/opd2413/opd-session-switch status` 为 `none`、`/etc/plasmalogin.conf.d/` 仅含原 `50-autologin.conf`、`getenforce = Enforcing` 且 `sudo ausearch -m avc -ts recent` 为 `<no matches>`、`sudo filefrag -v /boot/efi/KSHIM.CHO` 为 `1 extent found`。另用已安装的 `/usr/libexec/opd2413/opd-gamemode-hotkeys` 复测无头 `gamescope`，确认 `GAMESCOPE_COMPOSITE_FORCE=0` 被立即拉回 `1`。
+- **真机实测结果（`2026-12-19`，`真机通过`）：**
+  1. `session.log` 确认启动参数为 `--force-composition --mangoapp`、命中自编 `mangoapp`（`adreno: probing platform GPU sysfs for msm_dpu`）、`opd-gamemode-steam: XWayland #0 pre-sized to 1920x1080`；`opd-gamemode-hotkeys` 先输出 `enforced GAMESCOPE_COMPOSITE_FORCE=1 (initial)`，随后在 Steam 启动下发 `0` 时精确触发一次 `enforced GAMESCOPE_COMPOSITE_FORCE=1 (overrode client value 0)`，零循环、零 `Assertion`/崩溃。
+  2. 用户确认进入 Game Mode 后画面恢复正常（无彩色波浪条纹）、性能浮层正常显示 GPU 与电池数据、右侧快捷菜单禁用开关行为正常（`真机通过`），随后按用户要求本地提交 `0.1-25`–`0.1-26`（不推送）。
+
 
 
 
