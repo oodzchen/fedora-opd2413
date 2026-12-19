@@ -3647,6 +3647,71 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
 - **问题与改动：** 用户实测反馈 `0.1-29` 中档位说明图标易误认且内联面板文字超出隐藏。在 [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming) 中移除内联 `help_panel`，统一改用纯文本粗体 `?` 按钮弹出 Wayland 原生 `QMenu + QWidgetAction` 气泡（显式固定宽 `360 px` 并按 `heightForWidth()` 计算每段标签最小高度防止裁切），同时为「旁路供电」补充同款 `?` Popover 说明（作用、≥55% 固件门槛、快充与关闭建议）；[tests/gaming-test.sh](../tests/gaming-test.sh) 增加两个 Popover 零裁切几何断言。
 - **验证与装机结果（`2026-12-19`，`离线通过` + 装机验收通过，待用户复测）：** `tests/gaming-test.sh` 全通过；构建并升级安装 `opd2413-gaming-0.1-30.noarch.rpm`（SHA-256 `c781b69ebd7e63b44535d91d36ec6d2547316ab6cf08433ef96f6d67c61311dc`）后 `sudo rpm -V opd2413-gaming bluez tuned tuned-ppd` 零差异；真机无头 `/usr/bin/opd-gaming`（`enable_dbus=True`）校验 `profile` Popover `360x342`（6 标签，`min_margin=0px`）、`bypass` Popover `360x237`（4 标签，`min_margin=0px`）；`SELinux: Enforcing`、`ausearch -m avc -ts recent` 为 `<no matches>`、`KSHIM.CHO: 1 extent found`、`systemctl is-system-running = running`（0 failed）。暂未提交 Git。
 
+### `opd2413-device-0.1-19` + `opd2413-gaming-0.1-31` 16 GiB 内存/ZRAM、UFS 4.0 调频与悟空性能修复（`2026-12-19`，预期与判据）
+
+- **背景：** 排查《黑神话：悟空》（`2358720`）720p 仅 20+ FPS、磁盘慢与重启后重复编译着色器，锁定：（1）重启后启动项清空导致回落系统 Mesa 26.3.2、空 FEX 配置并跑在 `1920x1080` 100%；（2）`8 GiB lz4` zram + `swappiness=60` 在 14.5 GiB 可用 UMA 内存下触发 `btrfs_readahead`/`swap_cluster_alloc_table` `order:0 page allocation failure`；（3）UFS 4.0 `simple_ondemand` 空闲迅速跌回 `100 MHz / HS_GEAR2 / wb_on=0`；（4）Btrfs 数据块几乎全满（仅 `1.00 MiB` unallocated）且热缓存目录未开 `nodatacow`。
+- **改动范围与预期：**
+  1. [90-opd2413.conf](../device/systemd/zram-generator.conf.d/90-opd2413.conf)：改为 `zram-size = min(ram, 16384)`、`zram-resident-limit = min(ram / 2, 8192)`、`compression-algorithm = zstd`、`swap-priority = 100`；[50-opd2413-mm.conf](../device/sysctl.d/50-opd2413-mm.conf) 新增 `vm.min_free_kbytes = 131072`；[50-opd2413-mm.conf](../device/tmpfiles.d/50-opd2413-mm.conf) 新增 `lru_gen/min_ttl_ms = 1000`。
+  2. [60-opd2413-gaming.conf](../packaging/opd2413-gaming/src/sysctl/60-opd2413-gaming.conf) 改为 `vm.swappiness = 120` 与 `vm.vfs_cache_pressure = 50`；[60-opd2413-gaming.conf](../packaging/opd2413-gaming/src/tmpfiles/60-opd2413-gaming.conf) 新增 `1d84000.ufs/polling_interval = 20`；3 个 `tuned.conf` 与 [opd-power](../packaging/opd2413-gaming/src/bin/opd-power) 联动 UFS `devfreq`（性能/游戏档锁 `performance` 保 `HS_GEAR5 / 403 MHz / wb_on=1`，均衡/省电档恢复 `simple_ondemand`）。
+  3. 同步更新 [tests/gaming-test.sh](../tests/gaming-test.sh) 离线断言；另对用户态热缓存目录切换 `chattr -m +C` 并执行有界 `btrfs balance` 释放未分配空间，更新《黑神话：悟空》Steam 启动项为 `opd-game --gamescope --res 1280x720 --scaler sgsr --dx12-opt --no-smc fastest %command%`。
+- **判据：**
+  1. `tests/gaming-test.sh` 与 `tests/ufs-guard-test.sh` 离线全通过。
+  2. 升级安装后 `sudo rpm -V opd2413-device opd2413-gaming tuned tuned-ppd` 零差异、`/etc/tuned/profiles/` 无遗留 `.rpmnew`。
+  3. 实时重载后 `zram0` 为 `[zstd]` ~14–15 GiB（prio 100），`min_free_kbytes=131072`、`swappiness=120`、`vfs_cache_pressure=50`、`lru_gen/min_ttl_ms=1000`、`opd-power profile balanced|performance` 正确切换 UFS `governor`/`gear`/`wb_on`。
+  4. `getenforce = Enforcing`、`ausearch -m avc -ts recent` 无新增 AVC、`KSHIM.CHO` 保持 `1 extent found`、`systemctl is-system-running = running`（0 failed）；因涉及启动路径（`zram`/`sysctl`/`tmpfiles`），仍需冷启动复核与悟空实机复测。
+- **装机与实机验证结果（`2026-12-19`，`离线通过` + 在线实时生效，待冷启动复核与悟空实测）：**
+  1. **Steam 启动项：** 已备份 `localconfig.vdf` 至 `/tmp/localconfig.vdf.bak-20261219` 并仅更新 `2358720` 的 `LaunchOptions` 为 `"opd-game --gamescope --res 1280x720 --scaler sgsr --dx12-opt --no-smc fastest %command%"`（`opd-game --dry-run` 桌面/Game Mode 双路径均符合预期）。
+  2. **`opd2413-device-0.1-19.noarch.rpm`（SHA-256 `5535732195b089f8fe3d45ddc850868b537d3dc6a1f41e140912d224c2a8f4eb`）：** 已安装并经 `echo 1 > /sys/block/zram0/reset` 后实时重启 `systemd-zram-setup@zram0.service` 与 `dev-zram0.swap` 生效：`zram0 = 14.5G`、`prio 100`、`[zstd]`（`mem_limit` 属性为 `--w-------` 只写不可读）；`vm.min_free_kbytes = 131072`、`vm.watermark_scale_factor = 150`、`vm.page-cluster = 0`、`/sys/kernel/mm/lru_gen/min_ttl_ms = 1000`。
+  3. **UFS 调频实测纠偏（`0.1-31` → `0.1-32`）：** `0.1-31`（SHA-256 `b86b514e1e04c5c7881a257f4579fd514a78defc747b45a4eca5447221812339`）实测发现 `ufshcd` 在 `clk_scaling.is_suspended == true` 时，`ufshcd_devfreq_target()` 直接返回 `0` 导致 `devfreq governor=performance` 移除 `polling_interval` 且将 UFS 反锁在 `HS_GEAR2 / wb_on=0`（即使 8 MiB `direct` 读取后亦不升档）。对照内核源码后改为保持 `governor=simple_ondemand` + `polling_interval=20` 并通过 `/sys/bus/platform/devices/1d84000.ufs/clkscale_enable`（写 `0` 调用 `ufshcd_devfreq_scale(..., max_freq, true)` 原子升档；写 `1` 恢复动态缩放）控制满血锁定，重编安装 **`opd2413-gaming-0.1-32.noarch.rpm`**（SHA-256 `441a588eb820649c39a5a63c02a7dc9f64eaa5a1edbded37d70d473efd58b3a6`）。
+  4. **最终回读与验证：** `tests/gaming-test.sh` 与 `tests/ufs-guard-test.sh` 全通过；`/etc/tuned/profiles/` 无 `.rpmnew`；`sudo rpm -V opd2413-device opd2413-gaming tuned tuned-ppd` 零输出；实时 `opd-power profile performance` 下 `UFS (1d84000.ufs): gov=simple_ondemand poll=20 ms clkscale=0 HS_GEAR5 wb=1`（`flags/wb_enable=true`，2 s 后仍稳锁），`GPU (3d00000.gpu): gov=simple_ondemand poll=16 ms [443..1100 MHz]`；`vm.swappiness = 120`、`vm.vfs_cache_pressure = 50`、`vm.watermark_boost_factor = 0`；8 个 Steam/Mesa 热缓存目录已设 `chattr -m` + `+C`（`nodatacow`）；`sudo btrfs balance start -dusage=50 /` 搬移 `20/254` chunks 后 `Device unallocated` 从 `1.00 MiB` 增至 **`19.00 GiB`**；`getenforce = Enforcing`、`ausearch -m avc -ts recent` 为 `<no matches>`、`KSHIM.CHO: 1 extent found`；`systemctl is-system-running = degraded`（仅 1 条 21:31:26 退出悟空时遗留的 `drkonqi-coredump-processor@0-70-13042_26187-0.service`，非本次改动引起）。暂未提交 Git，待用户冷启动复核并重测《黑神话：悟空》。
+
+### `opd2413-gaming-0.1-33` 悟空卡死修复、移除冲突限帧与 `gamescope` DPU 硬件直出（`2026-12-19`，预期与判据）
+
+- **背景：** 复测《黑神话：悟空》（`2358720`）发现：（1）`--no-smc fastest` 导致 V8 JS / Mono JIT 启动卡死（`b1-backup-2026.12.19-15.17.37.log` 停在 `Unreal.js started` / `mono_set_allocator_vtable`）及切菜单进战斗多线程死锁（`b1.log` 停在 `23:23:07`，内核零 GPU 挂起/零 OOM/零 I/O 报错）；（2）`--fps-limit 40` / `DEFAULT_FPS_LIMIT=40` 与游戏内锁帧及 120 Hz 屏幕刷新冲突；（3）Game Mode 沿用 Fedora 原版 `gamescope-3.16.31` 强制 `3392×2400` `--force-composition` Vulkan SGSR 全屏合成开销显著，对比 `armadaos-freedom`（Y700 Gen 4）的 DPU 硬件直出存在额外 GPU 队列与带宽负担。
+- **改动范围与预期：**
+  1. 备份 `~/.local/share/Steam/userdata/.../config/localconfig.vdf` 至 `/tmp/localconfig.vdf.bak-20261219-2`，将 `2358720` 启动项从 `opd-game --gamescope --scaler sgsr --dx12-opt --fps-limit 40 --no-smc fastest %command%` 改为 `opd-game --dx12-opt fast %command%`（保留 `TSOEnabled`、`HalfBarrierTSOEnabled=1`、`SMCCHECKS`）。
+  2. 更新 `~/.config/opd2413/gaming.conf`：移除 `DEFAULT_FPS_LIMIT=40`，`GAMEMODE_PROFILE` 由 `gaming-cool` 切为 `gaming`（CPU 维持 `2745/3072 MHz` 甜点控温，GPU 放开 `443..1100 MHz`）。
+  3. 新增 [build-gamescope-opd2413.sh](../tools/gaming/build-gamescope-opd2413.sh)，在干净的 Fedora 45 aarch64 podman 容器内基于匹配 SRPM 编译安装用户态并排版本（不动系统 RPM）：
+     - `libliftoff-0.5.0` 合入 `armadaos-freedom` 的 `0020-libliftoff-fix-multiple-primary-plane-stacking.patch`，安装至 `~/.local/lib/opd2413-gamescope/libliftoff.so.0*`；
+     - `gamescope-3.16.31` 合入 Fedora 补丁 + `armadaos-freedom` `0009`（`force-vulkan-realtime`）、`0018`（ARM64 virtual white）、`0026`（SDR FSR→SGSR）、`0042`（跳过冗余 Steam 占位面），并新增 OPD2413 DPU12 UBWC 直出保护 `GAMESCOPE_DISABLE_UBWC_SCANOUT`，安装至 `~/.local/bin/{gamescope,gamescopectl,gamescopereaper}`（`RUNPATH=$ORIGIN/../lib/opd2413-gamescope`）。
+  4. 更新 [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session) 与 [tests/gaming-test.sh](../tests/gaming-test.sh)：优先检索 `~/.local/bin/gamescope` 并按 `GAMESCOPE_DISABLE_UBWC_SCANOUT` 自动识别——命中补丁版默认 `force_composition=0`、`GAMESCOPE_DISABLE_UBWC_SCANOUT=1`、`-F linear`（自动关闭 `CompositeForceGuard`）；回落原版或配置 `GAMEMODE_FORCE_COMPOSITION=1` 时保持 `--force-composition` + `-F sgsr`；支持 `OPD_GAMEMODE_SESSION_DRY_RUN=1` 干跑验证。
+- **判据：**
+  1. `libliftoff` 全量 meson 单测（含 `multi_primary`）通过；`gamescope` 无缺失库且精确解析 `~/.local/lib/opd2413-gamescope/libliftoff.so.0`；无头冒烟通过。
+  2. `tests/gaming-test.sh`（覆盖 3 条合成策略分支）与 `tests/ufs-guard-test.sh` 全通过。
+  3. 升级安装 `opd2413-gaming-0.1-33.noarch.rpm` 后实机 dry-run 命中 `patched_dpu=1 force_composition=0 disable_ubwc=1`、`rpm -V` 零差异、`SELinux Enforcing` 零 AVC、`KSHIM.CHO` `1 extent found`。
+- **装机与验证结果（`2026-12-19`，`离线通过` + 装机生效，待用户实屏验收与悟空重测）：**
+  1. **启动项与配置：** `opd-game --dry-run --dx12-opt fast -- echo hi` 输出 `PRESET=fast`、`UCLAMP_MIN=1024`、`FEX_TSOENABLED=`（开启）、`FEX_HALFBARRIERTSOENABLED=1`、`FEX_SMCCHECKS=`（开启）、`PROTON_VKD3D_LOWLATENCY=1`、`VKD3D_CONFIG=nodxr`、`VKD3D_FRAME_RATE=`（空）；`gaming.conf` 为 `GAMEMODE_AUTO_PROFILE=1` / `GAMEMODE_PROFILE=gaming` / `GAMEMODE_RESTORE_PROFILE=1`。
+  2. **`libliftoff` + `gamescope` 并排构建：** `libliftoff` `67/67` meson 单测全部通过（含 9 个 `multi_primary` 用例）；`gamescope` `294/294` 编译完成；`readelf -d ~/.local/bin/gamescope` 为 `RUNPATH [$ORIGIN/../lib/opd2413-gamescope]`；`ldd` 零缺失库且解析至 `.../lib/opd2413-gamescope/libliftoff.so.0`；`strings` 校验 `GAMESCOPE_DISABLE_UBWC_SCANOUT`、`force-vulkan-realtime`、`plane zpos invalid` 存在且无 `layer zpos under primary`；纯无头与 `-F linear --mangoapp` 双冒烟测试均退出 `0`（日志显示 Adreno 830 上 `requesting realtime-priority Vulkan queues`）。
+  3. **`opd2413-gaming-0.1-33.noarch.rpm`（SHA-256 `8daaf589496a69aa85757481e96572ff71b1dca15502340d8a6dcc9aa41d5b34`）：** `tests/gaming-test.sh` 与 `tests/ufs-guard-test.sh` 全通过；装机后 `OPD_GAMEMODE_SESSION_DRY_RUN=1 /usr/libexec/opd2413/opd-gamemode-session` 输出 `gamescope=~/.local/bin/gamescope patched_dpu=1 force_composition=0 disable_ubwc=1`、`-F linear`、无 `--force-composition`、`--mangoapp`。
+  4. **系统完整性：** `sudo rpm -V opd2413-gaming opd2413-device gamescope libliftoff mangohud tuned tuned-ppd` 零输出、`SELinux = Enforcing` 且 `ausearch -m avc -ts recent` 为 `<no matches>`、`/boot/efi/KSHIM.CHO` 为 `1 extent found`、`opd2413-gamemode-touch.socket` 为 `active`。如真机实屏发现任何 DPU12 花屏，可在 `~/.config/opd2413/gaming.conf` 加一行 `GAMEMODE_FORCE_COMPOSITION=1`（或删除 `~/.local/bin/gamescope`）立即回退。
+- **真机实测结果（`2026-12-19 23:59`–`2026-12-20 00:00`，`真机失败`）：**
+  1. 用户进入 Game Mode 后**仍花屏**并重启（`00:00:41` 启动）。
+  2. `session.log` 证实 `patched_dpu=1 force_composition=0 disable_ubwc=1`、`GAMESCOPE_DISABLE_UBWC_SCANOUT: filtering DRM_FORMAT_MOD_QCOM_COMPRESSED for linear DPU scanout` 与 `requesting realtime-priority Vulkan queues` 均已生效，且零 DRM 导入/修饰符报错、`journalctl -b -1 -k` 零 DPU/GPU 报错。
+  3. **定位根因：** 即使已合入 `0020-libliftoff` 并彻底过滤 UBWC（强制 `DRM_FORMAT_MOD_LINEAR`），当前 `7.2.15` 内核 MSM DPU12 对缩放后的宽平面（`>2560px` 双 SSPP 切分，如 `1920x1080 -> 3392x1908`）硬件直出仍花屏，确认为**内核侧缺少 `0229-drm-msm-dpu-program-source-split-order.patch` 等 source-split/QSEED 修复**。
+
+### `opd2413-gaming-0.1-34` 恢复默认 Vulkan 全合成并完成冷启动复核（`2026-12-20`，预期与判据）
+
+- **改动范围与预期：**
+  1. [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：将 `GAMEMODE_FORCE_COMPOSITION=auto` 默认恢复为 `1`（默认传 `-F sgsr --force-composition` + `CompositeForceGuard`，不设 `GAMESCOPE_DISABLE_UBWC_SCANOUT`），同时保留 `~/.local/bin/gamescope`（仍享用 `0009` `force-vulkan-realtime`、`0018`、`0026`、`0042` 补丁）与显式 `GAMEMODE_FORCE_COMPOSITION=0` 可选开关供后续内核补丁合入后验证。
+  2. [tests/gaming-test.sh](../tests/gaming-test.sh)：同步更新 3 条合成策略分支断言。
+- **装机与验证结果（`2026-12-20`，`离线通过` + 装机生效，待实屏复测）：**
+  1. `tests/gaming-test.sh` 与 `tests/ufs-guard-test.sh` 全通过；构建并安装 **`opd2413-gaming-0.1-34.noarch.rpm`**（SHA-256 `4db522db473a9456c792f496f88b347918f71a591832b355b367e1ca63f7b892`）。
+  2. `OPD_GAMEMODE_SESSION_DRY_RUN=1 /usr/libexec/opd2413/opd-gamemode-session` 输出 `gamescope=~/.local/bin/gamescope patched_dpu=1 force_composition=1 disable_ubwc=0`，含 `-F sgsr`、`--force-composition`、`--mangoapp`。
+  3. **冷启动复核（`00:00:41` 重启后）：** `opd2413-device-0.1-19` 参数全部持久化——`/dev/zram0` `14.5G` `zstd` `prio 100`、`vm.min_free_kbytes = 131072`、`vm.swappiness = 120`、`vm.vfs_cache_pressure = 50`、`lru_gen/min_ttl_ms = 1000`；`/etc/plasmalogin.conf.d/` 仅含 `50-autologin.conf`；`rpm -V`（7 包）零差异、`SELinux = Enforcing` 零 AVC、`KSHIM.CHO: 1 extent found`。
+  4. **真机实测结果（`2026-12-20`，`真机通过`）：** 用户确认 Game Mode 画面恢复正常（无花屏）且《黑神话：悟空》不再卡死。
+
+### `opd2413-gaming-0.1-35` 统一全游戏通用默认设置（`2026-12-20`，预期与判据）
+
+- **改动范围与预期：**
+  1. [61-opd2413-gaming.conf](../packaging/opd2413-gaming/src/environment.d/61-opd2413-gaming.conf) 与 [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：下沉经验证且对标 ArmadaOS 默认档的全游戏安全环境变量（`PROTON_USE_NTSYNC=1`、`PROTON_NO_ESYNC=0`、`PROTON_USE_PIPEWIRE=0`、`PROTON_VKD3D_LOWLATENCY=1`、`VKD3D_CONFIG=nodxr`、`FEX_X87REDUCEDPRECISION=1`、`FEX_MULTIBLOCK=1`、`FEX_PROFILESTATS=0`、`FEX_SILENTLOG=1`、`FEX_OUTPUTLOG=no`、`FEX_VECTORTSOENABLED=0`、`FEX_MEMCPYSETTSOENABLED=0`、`FEX_HALFBARRIERTSOENABLED=1`），保持 `TSOEnabled` 与 `SMC` 检测开启（`environment.d` 不设 `PULSE_LATENCY_MSEC`/`VK_DRIVER_FILES` 以免影响桌面音频/KWin），使留空 Steam 启动项的游戏也自动受益。
+  2. [opd-game](../packaging/opd2413-gaming/src/bin/opd-game)：更新默认建议为 `opd-game %command%`（或 `fast`），确保 `compat` 与 `--no-dx12-opt` 能正确覆盖继承的全局环境变量（`FEX_MULTIBLOCK=0`、`unset FEX_SMCCHECKS`、`unset PROTON_VKD3D_LOWLATENCY`、从 `VKD3D_CONFIG` 剥离 `nodxr`）。
+  3. [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming) 与 [opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)：在 Game Mode 档位选择器首项加入 `gaming`（「游戏」），并在说明气泡补齐条目；将全局通用默认统一为 `DEFAULT_FPS_LIMIT=0`、`GAMEMODE_AUTO_PROFILE=1`、`GAMEMODE_PROFILE=gaming`（CPU 2745/3072 MHz 控温 + GPU 443..1100 MHz 按需满血）、`GAMEMODE_RESTORE_PROFILE=1`；同步更新本机 `~/.config/opd2413/gaming.conf`。
+  4. [tests/gaming-test.sh](../tests/gaming-test.sh)：补齐 `compat`/`--no-dx12-opt` 继承清理、`61-opd2413-gaming.conf`/`opd-gamemode-session` 通用安全默认校验，以及 `opd-gaming` 新默认断言。
+- **装机与验证结果（`2026-12-20`，`离线通过` + 装机生效）：**
+  1. `tests/gaming-test.sh`（含 `opd-gaming` 新气泡几何不裁切检查）与 `tests/ufs-guard-test.sh` 全通过。
+  2. 构建并安装 **`opd2413-gaming-0.1-35.noarch.rpm`**（SHA-256 `73fc2b1a15c77b86be518e994a6d71e8c6cb0063b24553f0b676d21de2e743d3`）。
+  3. `OPD_GAMEMODE_SESSION_DRY_RUN=1 /usr/libexec/opd2413/opd-gamemode-session` 输出 `gamescope=~/.local/bin/gamescope patched_dpu=1 force_composition=1 disable_ubwc=0`（`-F sgsr --force-composition --mangoapp`）；`sudo rpm -V`（7 包）零差异、`SELinux = Enforcing` 零 AVC、`KSHIM.CHO: 1 extent found`；`~/.config/opd2413/gaming.conf` 为 `DEFAULT_FPS_LIMIT=0` / `GAMEMODE_AUTO_PROFILE=1` / `GAMEMODE_PROFILE=gaming` / `GAMEMODE_RESTORE_PROFILE=1`。随后按用户要求提交并推送至 `origin/main`。
+
 
 
 

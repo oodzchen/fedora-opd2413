@@ -93,7 +93,9 @@ grep -q '^UCLAMP_MIN=224$' <<<"$out"
 grep -q '^VK_DRIVER_FILES=/tmp/tu.json$' <<<"$out"
 grep -q 'gamescope -W 3392 -H 2400 -w 1696 -h 1200 -f -F sgsr -r 60 -- ' <<<"$out"
 
-out="$(OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run compat -- echo hi)"
+out="$(env -u VKD3D_CONFIG -u PROTON_VKD3D_LOWLATENCY OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run compat -- echo hi)"
+grep -q '^FEX_MULTIBLOCK=0$' <<<"$out"
+grep -q '^FEX_SMCCHECKS=$' <<<"$out"
 grep -q '^FEX_TSOENABLED=1$' <<<"$out"
 grep -q '^FEX_VECTORTSOENABLED=1$' <<<"$out"
 grep -q '^FEX_MEMCPYSETTSOENABLED=1$' <<<"$out"
@@ -101,27 +103,54 @@ grep -q '^FEX_HALFBARRIERTSOENABLED=1$' <<<"$out"
 grep -q '^FEX_STRICTINPROCESSSPLITLOCKS=1$' <<<"$out"
 grep -q '^FEX_X87REDUCEDPRECISION=0$' <<<"$out"
 
+# Inherited global defaults must be stripped by compat and --no-dx12-opt
+out="$(VKD3D_CONFIG=nodxr PROTON_VKD3D_LOWLATENCY=1 FEX_SMCCHECKS=none OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run compat -- echo hi)"
+grep -q '^FEX_MULTIBLOCK=0$' <<<"$out"
+grep -q '^FEX_SMCCHECKS=$' <<<"$out"
+grep -q '^PROTON_VKD3D_LOWLATENCY=$' <<<"$out"
+grep -q '^VKD3D_CONFIG=$' <<<"$out"
+
+out="$(VKD3D_CONFIG=nodxr,dxr11 PROTON_VKD3D_LOWLATENCY=1 OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run --no-dx12-opt -- echo hi)"
+grep -q '^PROTON_VKD3D_LOWLATENCY=$' <<<"$out"
+grep -q '^VKD3D_CONFIG=dxr11$' <<<"$out"
+
 # 1b. KDE power profile integration in opd-game
-out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run -- echo hi)"
+out="$(env -u VKD3D_CONFIG -u PROTON_VKD3D_LOWLATENCY OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run -- echo hi)"
 grep -q '^KDE_POWER_PROFILE=performance$' <<<"$out"
 grep -q '^PRESET=fast$' <<<"$out"
 grep -q '^UCLAMP_MIN=1024$' <<<"$out"
 grep -q '^PROTON_VKD3D_LOWLATENCY=1$' <<<"$out"
 grep -q '^VKD3D_CONFIG=nodxr$' <<<"$out"
 
-out="$(OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run -- echo hi)"
+out="$(env -u VKD3D_CONFIG -u PROTON_VKD3D_LOWLATENCY OPD_POWER_PROFILE_OVERRIDE=balanced "${OPD_GAME}" --dry-run -- echo hi)"
 grep -q '^KDE_POWER_PROFILE=balanced$' <<<"$out"
 grep -q '^PRESET=balanced$' <<<"$out"
 grep -q '^UCLAMP_MIN=256$' <<<"$out"
 grep -q '^VKD3D_CONFIG=$' <<<"$out"
 
-out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run compat -- echo hi)"
+out="$(env -u VKD3D_CONFIG -u PROTON_VKD3D_LOWLATENCY OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run compat -- echo hi)"
 grep -q '^PRESET=compat$' <<<"$out"
 grep -q '^VKD3D_CONFIG=$' <<<"$out"
 
-out="$(OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run --no-dx12-opt -- echo hi)"
+out="$(env -u VKD3D_CONFIG -u PROTON_VKD3D_LOWLATENCY OPD_POWER_PROFILE_OVERRIDE=performance "${OPD_GAME}" --dry-run --no-dx12-opt -- echo hi)"
 grep -q '^PRESET=fast$' <<<"$out"
 grep -q '^VKD3D_CONFIG=$' <<<"$out"
+
+# 1b2. Universal safe FEX/Proton/VKD3D defaults in environment.d & Game Mode
+ENV_CONF="${ROOT}/packaging/opd2413-gaming/src/environment.d/61-opd2413-gaming.conf"
+for cfg in "${ENV_CONF}" "${GAMEMODE_SESSION}"; do
+    grep -q 'PROTON_USE_NTSYNC' "$cfg"
+    grep -q 'PROTON_VKD3D_LOWLATENCY' "$cfg"
+    grep -q 'VKD3D_CONFIG' "$cfg"
+    grep -q 'nodxr' "$cfg"
+    grep -q 'FEX_HALFBARRIERTSOENABLED' "$cfg"
+    grep -q 'FEX_VECTORTSOENABLED' "$cfg"
+    grep -q 'FEX_MEMCPYSETTSOENABLED' "$cfg"
+    ! grep -q 'FEX_TSOENABLED=0' "$cfg"
+    ! grep -q 'FEX_SMCCHECKS=none' "$cfg"
+done
+! grep -q 'PULSE_LATENCY_MSEC' "${ENV_CONF}"
+! grep -q 'VK_DRIVER_FILES' "${ENV_CONF}"
 
 # 1c. Validate tuned profile overrides (fanless-safe schedutil + exact caps)
 python3 - "${ROOT}/packaging/opd2413-gaming/src/tuned" <<'PYEOF'
@@ -150,7 +179,27 @@ assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq
 assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "4089600"
 assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/max_freq") == "1100000000"
 assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "443000000"
+assert tp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
+assert tp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
+assert tp.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "0"
+
+for bal_name in ("balanced", "powersave"):
+    bp = configparser.ConfigParser()
+    bp.optionxform = str
+    bp.read(root / bal_name / "tuned.conf")
+    assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
+    assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
+    assert bp.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "1"
 PYEOF
+
+# 1d. Validate memory/zram/UFS config files
+grep -qx 'vm\.swappiness = 120' "${ROOT}/packaging/opd2413-gaming/src/sysctl/60-opd2413-gaming.conf"
+grep -qx 'vm\.vfs_cache_pressure = 50' "${ROOT}/packaging/opd2413-gaming/src/sysctl/60-opd2413-gaming.conf"
+grep -q '^w- /sys/class/devfreq/1d84000\.ufs/polling_interval - - - - 20$' "${ROOT}/packaging/opd2413-gaming/src/tmpfiles/60-opd2413-gaming.conf"
+grep -qx 'vm\.min_free_kbytes = 131072' "${ROOT}/device/sysctl.d/50-opd2413-mm.conf"
+grep -q '^w- /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000$' "${ROOT}/device/tmpfiles.d/50-opd2413-mm.conf"
+grep -qx 'zram-size = min(ram, 16384)' "${ROOT}/device/systemd/zram-generator.conf.d/90-opd2413.conf"
+grep -qx 'compression-algorithm = zstd' "${ROOT}/device/systemd/zram-generator.conf.d/90-opd2413.conf"
 
 # 2. opd-power against a mock sysfs root
 mkdir -p \
@@ -158,6 +207,8 @@ mkdir -p \
     "${TMP}/sys/devices/system/cpu/cpufreq/policy6/schedutil" \
     "${TMP}/sys/devices/system/cpu/cpuidle" \
     "${TMP}/sys/class/devfreq/3d00000.gpu" \
+    "${TMP}/sys/class/devfreq/1d84000.ufs" \
+    "${TMP}/sys/bus/platform/devices/1d84000.ufs/power_info" \
     "${TMP}/sys/class/thermal/thermal_zone0" \
     "${TMP}/sys/class/thermal/thermal_zone1" \
     "${TMP}/sys/class/power_supply/qcom-battmgr-bat" \
@@ -197,6 +248,17 @@ echo "160000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq"
 echo "1100000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq"
 echo "160000000" > "${TMP}/sys/class/devfreq/3d00000.gpu/cur_freq"
 
+echo "simple_ondemand" > "${TMP}/sys/class/devfreq/1d84000.ufs/governor"
+echo "userspace performance simple_ondemand" > "${TMP}/sys/class/devfreq/1d84000.ufs/available_governors"
+echo "60" > "${TMP}/sys/class/devfreq/1d84000.ufs/polling_interval"
+echo "100000000 403000000" > "${TMP}/sys/class/devfreq/1d84000.ufs/available_frequencies"
+echo "100000000" > "${TMP}/sys/class/devfreq/1d84000.ufs/min_freq"
+echo "403000000" > "${TMP}/sys/class/devfreq/1d84000.ufs/max_freq"
+echo "100000000" > "${TMP}/sys/class/devfreq/1d84000.ufs/cur_freq"
+echo "1" > "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable"
+echo "0" > "${TMP}/sys/bus/platform/devices/1d84000.ufs/wb_on"
+echo "HS_GEAR2" > "${TMP}/sys/bus/platform/devices/1d84000.ufs/power_info/gear"
+
 echo "cpu-1-0-0-thermal" > "${TMP}/sys/class/thermal/thermal_zone0/type"
 echo "45000" > "${TMP}/sys/class/thermal/thermal_zone0/temp"
 echo "gpuss0-thermal" > "${TMP}/sys/class/thermal/thermal_zone1/type"
@@ -226,26 +288,35 @@ test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" =
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/polling_interval")" = "16"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/polling_interval")" = "20"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile silent >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/polling_interval")" = "20"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile sustained >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming-cool >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "900000000"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile extreme >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" = "schedutil"
@@ -253,12 +324,15 @@ test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" =
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "660000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile balanced >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3532800"
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "4089600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "160000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" gpu-clock 830 >/dev/null
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "832000000"
@@ -283,6 +357,8 @@ test "$(cat "${TMP}/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_t
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"ntsync_present": true'
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"max_map_count": "2147483642"'
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"kde_profile": "performance"'
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"device": "1d84000.ufs"'
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" status | grep -q '^UFS (1d84000.ufs): .*clkscale=1 HS_GEAR2 wb=0$'
 
 # 3. Game Mode outer gamescope / mangohud / webhelper guards & steamos-session-select
 FAKE_OVERLAY="${TMP}/gameoverlayrenderer.so"
@@ -366,10 +442,34 @@ grep -q 'STEAM_USE_MANGOAPP=1' "${GAMEMODE_SESSION}"
 grep -q '\${HOME}/\.local/bin' "${GAMEMODE_SESSION}"
 test "$(grep -n '\${HOME}/\.local/bin' "${GAMEMODE_SESSION}" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'command -v mangoapp' "${GAMEMODE_SESSION}" | head -n1 | cut -d: -f1)"
 bash -n "${ROOT}/tools/gaming/build-mangohud-adreno.sh"
+bash -n "${ROOT}/tools/gaming/build-gamescope-opd2413.sh"
 grep -q 'systemctl --user unset-environment' "${GAMEMODE_SESSION}"
-grep -q '^export OPD_GAMEMODE_FORCE_COMPOSITION="\${OPD_GAMEMODE_FORCE_COMPOSITION:-1}"$' "${GAMEMODE_SESSION}"
+grep -q 'GAMESCOPE_DISABLE_UBWC_SCANOUT' "${GAMEMODE_SESSION}"
+grep -q 'GAMEMODE_FORCE_COMPOSITION' "${GAMEMODE_SESSION}"
 grep -q 'GS_ARGS+=(--force-composition)' "${GAMEMODE_SESSION}"
 ! awk '/^GS_ARGS=\(/,/^\)/' "${GAMEMODE_SESSION}" | grep -q -E '(^|[[:space:]])--disable-layers([[:space:]]|$)'
+# Exercise all 3 composition branches via OPD_GAMEMODE_SESSION_DRY_RUN=1
+GS_STOCK_BIN="${TMP}/gs_stock"
+GS_PATCHED_BIN="${TMP}/gs_patched"
+mkdir -p "${GS_STOCK_BIN}" "${GS_PATCHED_BIN}"
+printf '#!/bin/sh\n# stock gamescope\n' > "${GS_STOCK_BIN}/gamescope"
+printf '#!/bin/sh\n# GAMESCOPE_DISABLE_UBWC_SCANOUT\n' > "${GS_PATCHED_BIN}/gamescope"
+chmod +x "${GS_STOCK_BIN}/gamescope" "${GS_PATCHED_BIN}/gamescope"
+GS_EMPTY_HOME="${TMP}/gs_empty_home"
+mkdir -p "${GS_EMPTY_HOME}"
+out="$(env -u OPD_GAMEMODE_FORCE_COMPOSITION -u GAMESCOPE_DISABLE_UBWC_SCANOUT HOME="${GS_EMPTY_HOME}" XDG_RUNTIME_DIR="${TMP}/gs_rt" OPD_GAMING_CONF=/dev/null OPD_GAMEMODE_SESSION_DRY_RUN=1 PATH="${GS_STOCK_BIN}:/usr/bin:/bin" "${GAMEMODE_SESSION}")"
+grep -q 'patched_dpu=0 force_composition=1 disable_ubwc=0' <<<"$out"
+grep -q -- '-F sgsr' <<<"$out"
+grep -q -- '--force-composition' <<<"$out"
+out="$(env -u OPD_GAMEMODE_FORCE_COMPOSITION -u GAMESCOPE_DISABLE_UBWC_SCANOUT HOME="${GS_EMPTY_HOME}" XDG_RUNTIME_DIR="${TMP}/gs_rt" OPD_GAMING_CONF=/dev/null OPD_GAMEMODE_SESSION_DRY_RUN=1 PATH="${GS_PATCHED_BIN}:/usr/bin:/bin" "${GAMEMODE_SESSION}")"
+grep -q 'patched_dpu=1 force_composition=1 disable_ubwc=0' <<<"$out"
+grep -q -- '-F sgsr' <<<"$out"
+grep -q -- '--force-composition' <<<"$out"
+printf 'GAMEMODE_FORCE_COMPOSITION=0\n' > "${TMP}/gs_direct.conf"
+out="$(env -u OPD_GAMEMODE_FORCE_COMPOSITION -u GAMESCOPE_DISABLE_UBWC_SCANOUT HOME="${GS_EMPTY_HOME}" XDG_RUNTIME_DIR="${TMP}/gs_rt" OPD_GAMING_CONF="${TMP}/gs_direct.conf" OPD_GAMEMODE_SESSION_DRY_RUN=1 PATH="${GS_PATCHED_BIN}:/usr/bin:/bin" "${GAMEMODE_SESSION}")"
+grep -q 'patched_dpu=1 force_composition=0 disable_ubwc=1' <<<"$out"
+grep -q -- '-F linear' <<<"$out"
+! grep -q -- '--force-composition' <<<"$out"
 grep -q 'CompositeForceGuard' "${GAMEMODE_HOTKEYS}"
 grep -q 'GAMESCOPE_COMPOSITE_FORCE' "${GAMEMODE_HOTKEYS}"
 python3 -m py_compile "${GAMEMODE_HOTKEYS}"
@@ -868,6 +968,8 @@ python3 "${OPD_POWER}" status >/dev/null
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile power-saver >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 python3 - "${OPD_POWER}" "${TMP}" <<'PYEOF'
 import json, subprocess, sys
 opd_power, mock = sys.argv[1], sys.argv[2]
@@ -1052,12 +1154,20 @@ app.processEvents()
 conf = mod.read_gaming_conf(conf_path)
 assert conf.get("DEFAULT_FPS_LIMIT") == "40", conf
 
-# Toggling Game Mode auto-profile persists GAMEMODE_AUTO_PROFILE=1
+# Default universal Game Mode auto-profile is enabled and points to "gaming"
+assert win.gm_auto_check.isChecked(), "expected GAMEMODE_AUTO_PROFILE default checked"
+assert win.gm_profile_combo.currentData() == "gaming", win.gm_profile_combo.currentData()
+
+# Toggling Game Mode auto-profile off then back on persists expected defaults
+win.gm_auto_check.setChecked(False)
+app.processEvents()
+conf = mod.read_gaming_conf(conf_path)
+assert conf.get("GAMEMODE_AUTO_PROFILE") == "0", conf
 win.gm_auto_check.setChecked(True)
 app.processEvents()
 conf = mod.read_gaming_conf(conf_path)
 assert conf.get("GAMEMODE_AUTO_PROFILE") == "1", conf
-assert conf.get("GAMEMODE_PROFILE") == "gaming-cool", conf
+assert conf.get("GAMEMODE_PROFILE") == "gaming", conf
 assert conf.get("GAMEMODE_RESTORE_PROFILE") == "1", conf
 
 win.close()

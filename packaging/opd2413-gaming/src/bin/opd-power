@@ -69,6 +69,24 @@ def find_gpu_devfreq(sf: Sysfs) -> Path | None:
     return None
 
 
+def find_ufs_devfreq(sf: Sysfs) -> Path | None:
+    for d in sf.glob("/sys/class/devfreq/*"):
+        if "1d84000.ufs" in d.name or "ufs" in d.name:
+            return d
+    return None
+
+
+def find_ufs_device(sf: Sysfs) -> Path | None:
+    for rel in (
+        "/sys/bus/platform/devices/1d84000.ufs",
+        "/sys/devices/platform/soc@0/1d84000.ufs",
+    ):
+        p = sf.path(rel)
+        if p.exists():
+            return p
+    return None
+
+
 def find_battery(sf: Sysfs) -> Path | None:
     for b in sf.glob("/sys/class/power_supply/*"):
         if sf.read(b / "type") == "Battery":
@@ -255,6 +273,32 @@ def collect_status(sf: Sysfs) -> dict[str, Any]:
             "available_mhz": [f // 1_000_000 for f in avail],
         }
 
+    ufs_dir = find_ufs_devfreq(sf)
+    ufs_dev = find_ufs_device(sf)
+    ufs: dict[str, Any] = {}
+    if ufs_dir or ufs_dev:
+        if ufs_dir:
+            ufs = {
+                "device": ufs_dir.name,
+                "governor": sf.read(ufs_dir / "governor"),
+                "polling_interval_ms": int(sf.read(ufs_dir / "polling_interval", "0") or 0),
+                "cur_mhz": int(sf.read(ufs_dir / "cur_freq", "0") or 0) // 1_000_000,
+                "min_mhz": int(sf.read(ufs_dir / "min_freq", "0") or 0) // 1_000_000,
+                "max_mhz": int(sf.read(ufs_dir / "max_freq", "0") or 0) // 1_000_000,
+            }
+        else:
+            ufs = {"device": ufs_dev.name if ufs_dev else "1d84000.ufs"}
+        if ufs_dev:
+            cs = sf.read(ufs_dev / "clkscale_enable")
+            if cs:
+                ufs["clkscale_enable"] = cs
+            gear = sf.read(ufs_dev / "power_info/gear")
+            if gear:
+                ufs["gear"] = gear
+            wb_on = sf.read(ufs_dev / "wb_on")
+            if wb_on:
+                ufs["wb_on"] = wb_on
+
     temps: dict[str, float] = {}
     cpu_hot = (-100.0, "")
     gpu_hot = (-100.0, "")
@@ -330,7 +374,7 @@ def collect_status(sf: Sysfs) -> dict[str, Any]:
     charge_end = battery.get("charge_end_pct")
     bypass_active = bool(charge_end is not None and charge_end < 100)
 
-    return {
+    result: dict[str, Any] = {
         "cpus": cpus,
         "cpuidle": cpuidle,
         "gpu": gpu,
@@ -342,6 +386,9 @@ def collect_status(sf: Sysfs) -> dict[str, Any]:
         "gpu_cap_mhz": gpu_cap_mhz,
         "bypass_active": bypass_active,
     }
+    if ufs:
+        result["ufs"] = ufs
+    return result
 
 
 def print_status(data: dict[str, Any], as_json: bool) -> None:
@@ -365,6 +412,21 @@ def print_status(data: dict[str, Any], as_json: bool) -> None:
             f"GPU ({g['device']}): gov={g['governor']} poll={g['polling_interval_ms']} ms "
             f"{g['cur_mhz']} MHz [range {g['min_mhz']}..{g['max_mhz']} MHz]"
         )
+
+    u = data.get("ufs")
+    if u:
+        parts = []
+        if "governor" in u:
+            parts.append(f"gov={u['governor']}")
+        if "polling_interval_ms" in u:
+            parts.append(f"poll={u['polling_interval_ms']} ms")
+        if "clkscale_enable" in u:
+            parts.append(f"clkscale={u['clkscale_enable']}")
+        if "gear" in u:
+            parts.append(u["gear"])
+        if "wb_on" in u:
+            parts.append(f"wb={u['wb_on']}")
+        print(f"UFS ({u['device']}): " + " ".join(parts))
 
     th = data["thermals"]
     if th:
@@ -484,6 +546,38 @@ def apply_profile(sf: Sysfs, profile: str, sync_ppd: bool = True) -> None:
                 # Raise GPU floor to 60% (~660 MHz) to prevent heavy UE5 frame drops.
                 floor = next((f for f in freqs if f >= 660_000_000), lo)
                 sf.write(gpu_dir / "min_freq", floor)
+
+    ufs_dir = find_ufs_devfreq(sf)
+    if ufs_dir:
+        avail_ufs_govs = sf.read(ufs_dir / "available_governors").split()
+        if not avail_ufs_govs or "simple_ondemand" in avail_ufs_govs:
+            try:
+                sf.write(ufs_dir / "governor", "simple_ondemand")
+            except OSError:
+                pass
+        poll_path = ufs_dir / "polling_interval"
+        if poll_path.exists():
+            try:
+                sf.write(poll_path, 20)
+            except OSError:
+                pass
+
+    ufs_dev = find_ufs_device(sf)
+    if ufs_dev:
+        cs_path = ufs_dev / "clkscale_enable"
+        if cs_path.exists():
+            # On SM8750 ufshcd, devfreq governor=performance leaves HS_GEAR2/wb_on=0
+            # when clk_scaling is suspended; clkscale_enable=0 calls ufshcd_devfreq_scale
+            # atomically to lock HS_GEAR5 + WriteBooster while preserving s2idle/auto_hibern8.
+            want_cs = (
+                "0"
+                if canonical in ("gaming-cool", "gaming", "sustained", "performance", "extreme")
+                else "1"
+            )
+            try:
+                sf.write(cs_path, want_cs)
+            except OSError:
+                pass
 
 
 def apply_gpu_cap(sf: Sysfs, target: str) -> None:

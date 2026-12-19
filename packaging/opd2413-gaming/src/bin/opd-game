@@ -6,14 +6,14 @@
 #
 # Steam Launch Options examples:
 #   opd-game %command%
-#   opd-game --dx12-opt --no-smc fastest %command%
+#   opd-game fast %command%
 #   opd-game --gamescope --res 1696x1200 --fps 60 fast %command%
-#   opd-game --gamescope --res 1280x800 --scaler sgsr --dx12-opt fastest %command%
+#   (Experimental per-game only: fastest / --no-smc; may deadlock JIT/UE5 titles)
 #
 # Presets:
 #   balanced  (default) ntsync + WineD3D Vulkan + x87 reduced + fast TSO + uclamp 256
 #   fast      balanced + uclamp 1024 + nice -10 (if permitted) for full-clock schedutil ramp
-#   fastest   fast + FEX_TSOENABLED=0 (largest x86 CPU win; test per game)
+#   fastest   fast + FEX_TSOENABLED=0 (experimental per-game CPU tweak; may deadlock)
 #   compat    strict FEX TSO + split locks + full x87 precision + uclamp 256
 set -euo pipefail
 
@@ -394,6 +394,8 @@ case "$PRESET" in
         UCLAMP_MIN=1024
         ;;
     compat)
+        export FEX_MULTIBLOCK=0
+        unset FEX_SMCCHECKS || true
         export FEX_TSOENABLED=1
         export FEX_VECTORTSOENABLED=1
         export FEX_MEMCPYSETTSOENABLED=1
@@ -420,6 +422,21 @@ if [[ "$DX12_OPT" -eq 1 ]]; then
         export VKD3D_CONFIG="nodxr"
     elif [[ ",${VKD3D_CONFIG}," != *",nodxr,"* ]]; then
         export VKD3D_CONFIG="${VKD3D_CONFIG},nodxr"
+    fi
+elif [[ "$NO_DX12_OPT" -eq 1 || "$PRESET" == "compat" ]]; then
+    unset PROTON_VKD3D_LOWLATENCY || true
+    if [[ -n "${VKD3D_CONFIG:-}" ]]; then
+        _vkd3d_filtered=()
+        IFS=',' read -ra _vkd3d_parts <<<"${VKD3D_CONFIG}"
+        for _tok in "${_vkd3d_parts[@]}"; do
+            [[ -n "$_tok" && "$_tok" != "nodxr" ]] && _vkd3d_filtered+=("$_tok")
+        done
+        if (( ${#_vkd3d_filtered[@]} > 0 )); then
+            _vkd3d_joined=$(IFS=,; echo "${_vkd3d_filtered[*]}")
+            export VKD3D_CONFIG="${_vkd3d_joined}"
+        else
+            unset VKD3D_CONFIG || true
+        fi
     fi
 fi
 

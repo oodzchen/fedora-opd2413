@@ -5,20 +5,24 @@ set -euo pipefail
 
 LOG_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/opd2413-gamemode"
 mkdir -p -m 0700 "$LOG_DIR"
-exec >"${LOG_DIR}/session.log" 2>&1
+if [[ "${OPD_GAMEMODE_SESSION_DRY_RUN:-0}" != "1" ]]; then
+    exec >"${LOG_DIR}/session.log" 2>&1
+fi
 
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/opd-gamemode-${UID}}/opd-gamemode"
 mkdir -p -m 0700 "$STATE_DIR"
-rm -f "${STATE_DIR}/exit.flag" "${STATE_DIR}/steam-wrapper.pid"
-printf '%s\n' "$$" > "${STATE_DIR}/gamescope.pid"
+if [[ "${OPD_GAMEMODE_SESSION_DRY_RUN:-0}" != "1" ]]; then
+    rm -f "${STATE_DIR}/exit.flag" "${STATE_DIR}/steam-wrapper.pid"
+    printf '%s\n' "$$" > "${STATE_DIR}/gamescope.pid"
 
-if [[ -f /etc/plasmalogin.conf.d/90-opd2413-session-switch.conf ]] && command -v pkexec >/dev/null 2>&1; then
-    (pkexec /usr/libexec/opd2413/opd-session-switch clear >/dev/null 2>&1 || true) &
-fi
+    if [[ -f /etc/plasmalogin.conf.d/90-opd2413-session-switch.conf ]] && command -v pkexec >/dev/null 2>&1; then
+        (pkexec /usr/libexec/opd2413/opd-session-switch clear >/dev/null 2>&1 || true) &
+    fi
 
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user unset-environment \
-        WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_SESSION_TYPE QT_QPA_PLATFORM 2>/dev/null || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user unset-environment \
+            WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_SESSION_TYPE QT_QPA_PLATFORM 2>/dev/null || true
+    fi
 fi
 
 export OPD_GAMEMODE_SESSION=1
@@ -34,11 +38,6 @@ export DISABLE_GAMESCOPE_WSI="${DISABLE_GAMESCOPE_WSI:-1}"
 export GAMESCOPE_FORCE_VULKAN_REALTIME=1
 export GAMESCOPE_ZENITY_DISABLE=1
 export GAMESCOPE_DISABLE_ASYNC_FLIPS=1
-# Force Vulkan full composition on OPD2413: stock gamescope-3.16.31 treats
-# --disable-layers as a no-op and lacks Zaviya's scaled-layer0 / multi-primary
-# libliftoff guards, causing MSM DPU12 QSEED/UBWC wavy-stripe corruption behind
-# the unscaled mangoapp overlay.
-export OPD_GAMEMODE_FORCE_COMPOSITION="${OPD_GAMEMODE_FORCE_COMPOSITION:-1}"
 export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
 export vk_xwayland_wait_ready=false
 # Expose only controls that actually work on OPD2413 (fixed 120 Hz DSI-1, no
@@ -66,32 +65,21 @@ export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
 export MESA_GLSL_CACHE_MAX_SIZE="${MESA_GLSL_CACHE_MAX_SIZE:-8G}"
 export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
 export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
+export PROTON_NO_ESYNC="${PROTON_NO_ESYNC:-0}"
+export PROTON_USE_PIPEWIRE="${PROTON_USE_PIPEWIRE:-0}"
+export PROTON_VKD3D_LOWLATENCY="${PROTON_VKD3D_LOWLATENCY:-1}"
+export VKD3D_CONFIG="${VKD3D_CONFIG:-nodxr}"
+export FEX_X87REDUCEDPRECISION="${FEX_X87REDUCEDPRECISION:-1}"
+export FEX_MULTIBLOCK="${FEX_MULTIBLOCK:-1}"
+export FEX_PROFILESTATS="${FEX_PROFILESTATS:-0}"
+export FEX_SILENTLOG="${FEX_SILENTLOG:-1}"
+export FEX_OUTPUTLOG="${FEX_OUTPUTLOG:-no}"
+export FEX_VECTORTSOENABLED="${FEX_VECTORTSOENABLED:-0}"
+export FEX_MEMCPYSETTSOENABLED="${FEX_MEMCPYSETTSOENABLED:-0}"
+export FEX_HALFBARRIERTSOENABLED="${FEX_HALFBARRIERTSOENABLED:-1}"
 
-if ! command -v gamescope >/dev/null 2>&1; then
-    echo "opd-gamemode-session: gamescope not installed" >&2
-    exit 127
-fi
-
-GS_ARGS=(
-    --backend drm
-    --prefer-output DSI-1
-    -W 3392 -H 2400
-    -w 1696 -h 1200
-    -r 120
-    -S fit
-    -F sgsr
-    -e
-    --xwayland-count 2
-    --default-touch-mode 4
-    --hide-cursor-delay 3000
-    --debug-focus
-)
-
-if [[ "${OPD_GAMEMODE_FORCE_COMPOSITION}" == "1" ]]; then
-    GS_ARGS+=(--force-composition)
-fi
-
-# Prefer user-installed Adreno v0.8.4 mangoapp in ~/.local/bin over Fedora's stock binary.
+# Prefer user-installed patched gamescope and Adreno v0.8.4 mangoapp in ~/.local/bin
+# over Fedora's stock binaries without modifying distribution RPMs.
 if [[ -d "${HOME}/.local/bin" ]]; then
     case ":${PATH}:" in
         *":${HOME}/.local/bin:"*) ;;
@@ -99,28 +87,18 @@ if [[ -d "${HOME}/.local/bin" ]]; then
     esac
 fi
 
-if command -v mangoapp >/dev/null 2>&1; then
-    printf 'opd-gamemode-session: mangoapp=%s\n' "$(command -v mangoapp)"
-    GS_ARGS+=(--mangoapp)
-    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=0
-    export STEAM_USE_MANGOAPP=1
-    export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
-    export STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1
-    export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
-    export MANGOHUD_CONFIGFILE="${STATE_DIR}/mangohud-config"
-    [[ -s "$MANGOHUD_CONFIGFILE" ]] || printf 'no_display\n' > "$MANGOHUD_CONFIGFILE"
-else
-    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=1
-    export STEAM_USE_MANGOAPP=0
+if ! command -v gamescope >/dev/null 2>&1; then
+    echo "opd-gamemode-session: gamescope not installed" >&2
+    exit 127
 fi
-
-printf 'opd-gamemode-session: starting gamescope %s\n' "${GS_ARGS[*]}"
+GAMESCOPE_BIN="$(command -v gamescope)"
 
 CONF_FILE="${OPD_GAMING_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/opd2413/gaming.conf}"
-GAMEMODE_AUTO_PROFILE="0"
-GAMEMODE_PROFILE="gaming-cool"
+GAMEMODE_AUTO_PROFILE="1"
+GAMEMODE_PROFILE="gaming"
 GAMEMODE_GPU_CAP="auto"
 GAMEMODE_RESTORE_PROFILE="1"
+GAMEMODE_FORCE_COMPOSITION="auto"
 if [[ -r "$CONF_FILE" ]]; then
     while IFS='=' read -r _k _v; do
         _k="${_k#"${_k%%[![:space:]]*}"}"
@@ -147,8 +125,82 @@ if [[ -r "$CONF_FILE" ]]; then
             GAMEMODE_RESTORE_PROFILE)
                 [[ "$_v" == "0" || "$_v" == "1" ]] && GAMEMODE_RESTORE_PROFILE="$_v"
                 ;;
+            GAMEMODE_FORCE_COMPOSITION)
+                [[ "$_v" == "auto" || "$_v" == "0" || "$_v" == "1" ]] && GAMEMODE_FORCE_COMPOSITION="$_v"
+                ;;
         esac
     done < "$CONF_FILE"
+fi
+
+GAMESCOPE_PATCHED_DPU=0
+if [[ -r "$GAMESCOPE_BIN" ]] && grep -aq "GAMESCOPE_DISABLE_UBWC_SCANOUT" "$GAMESCOPE_BIN" 2>/dev/null; then
+    GAMESCOPE_PATCHED_DPU=1
+fi
+
+if [[ "${OPD_GAMEMODE_FORCE_COMPOSITION:-}" == "0" || "${OPD_GAMEMODE_FORCE_COMPOSITION:-}" == "1" ]]; then
+    :
+elif [[ "$GAMEMODE_FORCE_COMPOSITION" == "0" || "$GAMEMODE_FORCE_COMPOSITION" == "1" ]]; then
+    OPD_GAMEMODE_FORCE_COMPOSITION="$GAMEMODE_FORCE_COMPOSITION"
+else
+    # Kernel 7.2.15 MSM DPU12 corrupts scaled wide (>2560px dual-SSPP) planes
+    # even with DRM_FORMAT_MOD_LINEAR + patched libliftoff (0020) until kernel
+    # 0229 source-split ordering is ported. Keep Vulkan full composition on by
+    # default while still using ~/.local/bin/gamescope for 0009/0018/0026/0042.
+    OPD_GAMEMODE_FORCE_COMPOSITION="1"
+fi
+export OPD_GAMEMODE_FORCE_COMPOSITION
+
+GS_ARGS=(
+    --backend drm
+    --prefer-output DSI-1
+    -W 3392 -H 2400
+    -w 1696 -h 1200
+    -r 120
+    -S fit
+)
+
+if [[ "${OPD_GAMEMODE_FORCE_COMPOSITION}" == "0" ]]; then
+    export GAMESCOPE_DISABLE_UBWC_SCANOUT="${GAMESCOPE_DISABLE_UBWC_SCANOUT:-1}"
+    GS_ARGS+=(-F linear)
+else
+    GS_ARGS+=(-F sgsr)
+fi
+
+GS_ARGS+=(
+    -e
+    --xwayland-count 2
+    --default-touch-mode 4
+    --hide-cursor-delay 3000
+    --debug-focus
+)
+
+if [[ "${OPD_GAMEMODE_FORCE_COMPOSITION}" == "1" ]]; then
+    GS_ARGS+=(--force-composition)
+fi
+
+if command -v mangoapp >/dev/null 2>&1; then
+    printf 'opd-gamemode-session: mangoapp=%s\n' "$(command -v mangoapp)"
+    GS_ARGS+=(--mangoapp)
+    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=0
+    export STEAM_USE_MANGOAPP=1
+    export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
+    export STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1
+    export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
+    export MANGOHUD_CONFIGFILE="${STATE_DIR}/mangohud-config"
+    if [[ "${OPD_GAMEMODE_SESSION_DRY_RUN:-0}" != "1" ]]; then
+        [[ -s "$MANGOHUD_CONFIGFILE" ]] || printf 'no_display\n' > "$MANGOHUD_CONFIGFILE"
+    fi
+else
+    export GAMESCOPE_MANGOAPP_SOCKET_DISABLE=1
+    export STEAM_USE_MANGOAPP=0
+fi
+
+printf 'opd-gamemode-session: gamescope=%s patched_dpu=%s force_composition=%s disable_ubwc=%s\n' \
+    "$GAMESCOPE_BIN" "$GAMESCOPE_PATCHED_DPU" "$OPD_GAMEMODE_FORCE_COMPOSITION" "${GAMESCOPE_DISABLE_UBWC_SCANOUT:-0}"
+printf 'opd-gamemode-session: starting gamescope %s\n' "${GS_ARGS[*]}"
+
+if [[ "${OPD_GAMEMODE_SESSION_DRY_RUN:-0}" == "1" ]]; then
+    exit 0
 fi
 
 if [[ "$GAMEMODE_AUTO_PROFILE" == "1" && -x /usr/bin/opd-power ]] && command -v pkexec >/dev/null 2>&1; then
@@ -192,4 +244,4 @@ fi
 # Keep gamescope itself on the stable system Mesa driver; individual games
 # launched with opd-game opt into ~/.local/share/opd2413-turnip/default.
 ulimit -c 0 2>/dev/null || true
-exec gamescope "${GS_ARGS[@]}" -- /usr/libexec/opd2413/opd-gamemode-steam
+exec "$GAMESCOPE_BIN" "${GS_ARGS[@]}" -- /usr/libexec/opd2413/opd-gamemode-steam
