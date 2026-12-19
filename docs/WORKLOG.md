@@ -3624,6 +3624,29 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   1. `session.log` 确认启动参数为 `--force-composition --mangoapp`、命中自编 `mangoapp`（`adreno: probing platform GPU sysfs for msm_dpu`）、`opd-gamemode-steam: XWayland #0 pre-sized to 1920x1080`；`opd-gamemode-hotkeys` 先输出 `enforced GAMESCOPE_COMPOSITE_FORCE=1 (initial)`，随后在 Steam 启动下发 `0` 时精确触发一次 `enforced GAMESCOPE_COMPOSITE_FORCE=1 (overrode client value 0)`，零循环、零 `Assertion`/崩溃。
   2. 用户确认进入 Game Mode 后画面恢复正常（无彩色波浪条纹）、性能浮层正常显示 GPU 与电池数据、右侧快捷菜单禁用开关行为正常（`真机通过`），随后按用户要求本地提交 `0.1-25`–`0.1-26`（不推送）。
 
+### `0.1-27` 轻量级 Qt6 游戏控制面板 `opd-gaming`、KDE 电源双向同步与手柄图标统一（`2026-12-19`，预期与判据）
+
+- **改动范围与预期：**
+  1. 新增 [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming)（PySide6/Qt6，跟随 KDE Breeze 亮/暗主题，图标 `input-gamepad`）：包含顶部实时状态条、5 档等宽性能切换（含点击 `?` 展开/收起的档位说明面板）、GPU 上限（`自动`/`900`/`832`/`734 MHz`）、旁路供电（开关 + 55–100%）、默认帧率上限（`不限`/`30`/`40`/`45`/`60`）、Game Mode 自动切档/退出恢复与底部切换 Game Mode 按钮；经 `QtDBus` 监听 `org.freedesktop.UPower.PowerProfiles` `PropertiesChanged` 实现与 KDE 电源设置实时双向同步。
+  2. 升级 [opd-power](../packaging/opd2413-gaming/src/bin/opd-power)（`power-saver` 别名、`gpu-cap`、`PROFILE:`/JSON 状态字段、`sched_energy_aware` 与 KDE 电源同步、`PKEXEC_UID` 禁 `--sysfs-root` 覆盖），并新增 [org.opd2413.power.policy](../packaging/opd2413-gaming/src/polkit/org.opd2413.power.policy) 与 [60-opd2413-power.rules](../packaging/opd2413-gaming/src/polkit/60-opd2413-power.rules)（仅限本地活跃 `@wheel` 免密）。
+  3. 打通 `~/.config/opd2413/gaming.conf`：[opd-game](../packaging/opd2413-gaming/src/bin/opd-game) 自动应用 `DEFAULT_FPS_LIMIT` 并在 Game Mode 内跳过嵌套 `--gamescope` 时将 `--fps N` 映射为 `VKD3D_FRAME_RATE=N`/`DXVK_FRAME_RATE=N`；[opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session)、[opd-gamemode-restore-power](../packaging/opd2413-gaming/src/libexec/opd-gamemode-restore-power)、[opd-gamemode-steam](../packaging/opd2413-gaming/src/libexec/opd-gamemode-steam) 与 [opd2413-session-switch-clear.desktop](../packaging/opd2413-gaming/src/autostart/opd2413-session-switch-clear.desktop) 实现进 Game Mode 自动切档、退出及回桌面兜底恢复。
+  4. 新增 [opd-gaming.desktop](../packaging/opd2413-gaming/src/applications/opd-gaming.desktop)，并将 [opd2413-return-to-gamemode.desktop](../packaging/opd2413-gaming/src/applications/opd2413-return-to-gamemode.desktop)（含用户桌面副本）图标从 `Icon=steam` 改为 `Icon=input-gamepad`。
+- **判据：**
+  1. [tests/gaming-test.sh](../tests/gaming-test.sh) 离线测试全通过；构建并升级安装 `opd2413-gaming-0.1-27.noarch.rpm`（SHA-256 `fcd5877ed12e689898fdb527bee57fbac1843dfedc57369b702a4eddc60785ba`）后 `sudo rpm -V opd2413-gaming bluez tuned tuned-ppd` 零差异。
+  2. `pkexec /usr/bin/opd-power` 免密可切换 `gaming-cool`、`gpu-cap 832`、`power-saver` 并恢复原档位，且与 `org.freedesktop.UPower.PowerProfiles` `ActiveProfile` 双向同步无错位。
+  3. 已装 `/usr/bin/opd-gaming` 无头真机 `/sys` + D-Bus 冒烟通过，两个 `.desktop` 文件均为 `Icon=input-gamepad`。
+  4. `getenforce = Enforcing`、`sudo ausearch -m avc -ts recent` 零新增 AVC、`sudo filefrag /boot/efi/KSHIM.CHO` 为 `1 extent found`、`systemctl --failed` 零新增失败项。
+- **装机与实机核验结果（`2026-12-19`，`离线通过` + 装机/D-Bus/无头真机验收通过，待用户交互式打开界面与 Game Mode 自动切档/恢复验收）：**
+  1. **`0.1-27` 实机核验发现并修复两处现网问题：**
+     - **`0.1-27` → `0.1-28`**：`pkexec /usr/bin/opd-power profile gaming-cool` 免密成功并同步 KDE `ActiveProfile=performance`，但 `tuned` 异步线程在 `busctl` 返回后才完成 `start_tuning()` 并把 `scaling_max_freq`/`gpu max_freq` 覆盖回 `throughput-performance` 满血值（且偶发与 `min_freq` 竞态）。在 [opd-power](../packaging/opd2413-gaming/src/bin/opd-power) 中改为先通过 `Gio` 订阅 `com.redhat.tuned.control.profile_changed` 信号，等 `tuned` 完成写入后再叠加 `gaming-cool` / `extreme` 等细粒度频点（SHA-256 `712ed30999561c8da2015c2b1dddb0d708d8620f4444438ccec99d47badd1060`）。实测跨档位矩阵 `balanced` → `gaming-cool`（`2745600`/`3072000`、`443..900`、`ppd=performance`）→ `gpu-cap 832`（`443..832`）→ `power-saver`（`ppd=power-saver`）→ KDE 反向切 `performance` → KDE 反向切 `balanced`（保留电池阈值 `84%`）全通过。
+     - **`0.1-28` → `0.1-29`**：真机 `enable_dbus=True` 冒烟发现 PySide6 `QtDBus.QDBusConnection.connect()` 需 6 参数（`self, QtCore.SLOT(...)`）。修复 [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming) 并重新通过 [tests/gaming-test.sh](../tests/gaming-test.sh) 后构建安装 `opd2413-gaming-0.1-29.noarch.rpm`（SHA-256 `26784a9e6a770d3831db207e225325f224deb1af3e73f4494b74e6f49d04a8c1`）。
+  2. **`0.1-29` 最终实机验收：** `sudo rpm -V opd2413-gaming bluez tuned tuned-ppd` 零差异；无头 `/usr/bin/opd-gaming`（`enable_dbus=True`、停用轮询定时器）实测外部 `busctl` 切换 `performance` / `balanced` 各精确触发 1 次 `QtDBus` 回调并同步选中对应按钮，`?` 说明面板展开/收起正常，实时读数完整（`35°C 1.36 · 1.02 GHz | 33°C 160 MHz | 76% 旁路 84% | 均衡`）；用户桌面与系统 `/usr/share/applications/` 下 3 个 `.desktop` 文件均为 `Icon=input-gamepad`（已刷新 `kbuildsycoca6`）；`getenforce = Enforcing`、`sudo ausearch -m avc -ts recent` 为 `<no matches>`、`sudo filefrag /boot/efi/KSHIM.CHO` 为 `1 extent found`、`systemctl is-system-running = running`（0 failed）。暂未提交 Git，待用户交互式验收。
+
+### `0.1-30` `opd-gaming` 说明改为防裁切 Popover 并补齐旁路供电说明（`2026-12-19`，预期与判据）
+
+- **问题与改动：** 用户实测反馈 `0.1-29` 中档位说明图标易误认且内联面板文字超出隐藏。在 [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming) 中移除内联 `help_panel`，统一改用纯文本粗体 `?` 按钮弹出 Wayland 原生 `QMenu + QWidgetAction` 气泡（显式固定宽 `360 px` 并按 `heightForWidth()` 计算每段标签最小高度防止裁切），同时为「旁路供电」补充同款 `?` Popover 说明（作用、≥55% 固件门槛、快充与关闭建议）；[tests/gaming-test.sh](../tests/gaming-test.sh) 增加两个 Popover 零裁切几何断言。
+- **验证与装机结果（`2026-12-19`，`离线通过` + 装机验收通过，待用户复测）：** `tests/gaming-test.sh` 全通过；构建并升级安装 `opd2413-gaming-0.1-30.noarch.rpm`（SHA-256 `c781b69ebd7e63b44535d91d36ec6d2547316ab6cf08433ef96f6d67c61311dc`）后 `sudo rpm -V opd2413-gaming bluez tuned tuned-ppd` 零差异；真机无头 `/usr/bin/opd-gaming`（`enable_dbus=True`）校验 `profile` Popover `360x342`（6 标签，`min_margin=0px`）、`bypass` Popover `360x237`（4 标签，`min_margin=0px`）；`SELinux: Enforcing`、`ausearch -m avc -ts recent` 为 `<no matches>`、`KSHIM.CHO: 1 extent found`、`systemctl is-system-running = running`（0 failed）。暂未提交 Git。
+
 
 
 

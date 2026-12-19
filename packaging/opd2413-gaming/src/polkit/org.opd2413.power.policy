@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OPD2413</vendor>
+  <action id="org.opd2413.power.control">
+    <description>Control OPD2413 power profile, GPU clock cap, and bypass charging</description>
+    <description xml:lang="zh_CN">控制 OPD2413 性能档位、GPU 频率上限与旁路供电</description>
+    <message>Authentication is required to adjust OPD2413 power settings</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/opd-power</annotate>
+  </action>
+</policyconfig>

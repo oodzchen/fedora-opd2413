@@ -14,13 +14,24 @@ import argparse
 import glob
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 # qcom_battmgr enforces a ~55 % minimum stop threshold on SM8750.
 CHARGE_FLOOR = 55
-PROFILES = ("silent", "balanced", "sustained", "gaming-cool", "gaming", "performance", "extreme")
+PROFILES = ("silent", "power-saver", "balanced", "sustained", "gaming-cool", "gaming", "performance", "extreme")
+PPD_PROFILE_MAP = {
+    "silent": "power-saver",
+    "power-saver": "power-saver",
+    "balanced": "balanced",
+    "sustained": "performance",
+    "gaming-cool": "performance",
+    "gaming": "performance",
+    "performance": "performance",
+    "extreme": "performance",
+}
 
 
 class Sysfs:
@@ -63,6 +74,152 @@ def find_battery(sf: Sysfs) -> Path | None:
         if sf.read(b / "type") == "Battery":
             return b
     return None
+
+
+def set_kde_power_profile(ppd_profile: str) -> bool:
+    expected_tuned = {
+        "power-saver": ("powersave",),
+        "balanced": ("balanced", "balanced-battery"),
+        "performance": ("throughput-performance",),
+    }.get(ppd_profile, (ppd_profile,))
+
+    try:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        gi.require_version("Gio", "2.0")
+        from gi.repository import GLib, Gio
+
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        cur_var = bus.call_sync(
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.freedesktop.UPower.PowerProfiles", "ActiveProfile")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        cur_ppd = cur_var.unpack()[0]
+        if cur_ppd == ppd_profile:
+            return True
+
+        loop = GLib.MainLoop()
+        done = False
+
+        def on_profile_changed(_conn, _sender, _path, _iface, _signal, params, _data):
+            nonlocal done
+            tuned_name = params.unpack()[0]
+            if tuned_name in expected_tuned:
+                done = True
+                if loop.is_running():
+                    loop.quit()
+
+        def on_timeout():
+            if loop.is_running():
+                loop.quit()
+            return False
+
+        sub_id = bus.signal_subscribe(
+            "com.redhat.tuned",
+            "com.redhat.tuned.control",
+            "profile_changed",
+            "/Tuned",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            on_profile_changed,
+            None,
+        )
+        timer_id = GLib.timeout_add(3000, on_timeout)
+        try:
+            bus.call_sync(
+                "org.freedesktop.UPower.PowerProfiles",
+                "/org/freedesktop/UPower/PowerProfiles",
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                GLib.Variant(
+                    "(ssv)",
+                    ("org.freedesktop.UPower.PowerProfiles", "ActiveProfile", GLib.Variant("s", ppd_profile)),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+            if not done:
+                loop.run()
+        finally:
+            GLib.source_remove(timer_id)
+            bus.signal_unsubscribe(sub_id)
+        return True
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.run(
+            [
+                "busctl",
+                "call",
+                "--timeout=5",
+                "org.freedesktop.UPower.PowerProfiles",
+                "/org/freedesktop/UPower/PowerProfiles",
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                "ssv",
+                "org.freedesktop.UPower.PowerProfiles",
+                "ActiveProfile",
+                "s",
+                ppd_profile,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0:
+            import time
+
+            time.sleep(0.6)
+            return True
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def detect_effective_profile(
+    cpus: list[dict[str, Any]],
+    gpu: dict[str, Any],
+    kde_profile: str,
+) -> str:
+    p0_max = 0
+    p6_max = 0
+    for c in cpus:
+        members = str(c.get("cpus", "")).split()
+        hw_or_max = int(c.get("max_khz", 0) or 0)
+        if "0" in members:
+            p0_max = hw_or_max
+        if "6" in members or "7" in members:
+            p6_max = hw_or_max
+
+    g_min = int(gpu.get("min_mhz", 0) or 0)
+    g_max = int(gpu.get("max_mhz", 0) or 0)
+
+    if p0_max and p6_max and p0_max <= 2_760_000 and p6_max <= 3_080_000:
+        return "gaming-cool" if (g_max and g_max <= 900) else "gaming"
+    if p0_max and p6_max and p0_max <= 3_340_000 and p6_max <= 3_530_000 and g_min >= 650:
+        return "extreme"
+    if p6_max and p6_max <= 2_900_000 and (kde_profile == "power-saver" or (g_max and g_max <= 850)):
+        return "power-saver"
+    if p6_max and p6_max <= 3_530_000 and p0_max >= 3_500_000 and g_min >= 400:
+        return "sustained"
+    if kde_profile == "performance" or g_min >= 400:
+        return "performance"
+    if kde_profile == "balanced":
+        return "balanced"
+    return "custom"
 
 
 def collect_status(sf: Sysfs) -> dict[str, Any]:
@@ -165,6 +322,13 @@ def collect_status(sf: Sysfs) -> dict[str, Any]:
     }
 
     ntsync = sf.path("/dev/ntsync").exists()
+    effective_profile = detect_effective_profile(cpus, gpu, kde_profile)
+    avail_mhz = gpu.get("available_mhz") or []
+    g_hi = max(avail_mhz) if avail_mhz else 0
+    g_max = int(gpu.get("max_mhz", 0) or 0)
+    gpu_cap_mhz = None if (not g_hi or not g_max or g_max >= g_hi) else g_max
+    charge_end = battery.get("charge_end_pct")
+    bypass_active = bool(charge_end is not None and charge_end < 100)
 
     return {
         "cpus": cpus,
@@ -174,6 +338,9 @@ def collect_status(sf: Sysfs) -> dict[str, Any]:
         "battery": battery,
         "sysctl": sysctl,
         "ntsync_present": ntsync,
+        "effective_profile": effective_profile,
+        "gpu_cap_mhz": gpu_cap_mhz,
+        "bypass_active": bypass_active,
     }
 
 
@@ -222,6 +389,7 @@ def print_status(data: dict[str, Any], as_json: bool) -> None:
         )
 
     sc = data["sysctl"]
+    print(f"PROFILE: {data['effective_profile']}")
     print(f"KDE_POWER: {sc['kde_profile']} (tuned={sc['tuned_profile']})")
     print(
         f"TUNING: ntsync={'yes' if data['ntsync_present'] else 'no'} "
@@ -235,7 +403,12 @@ def print_status(data: dict[str, Any], as_json: bool) -> None:
     )
 
 
-def apply_profile(sf: Sysfs, profile: str) -> None:
+def apply_profile(sf: Sysfs, profile: str, sync_ppd: bool = True) -> None:
+    canonical = "silent" if profile == "power-saver" else profile
+    if sync_ppd and sf.root == Path("/"):
+        target_ppd = PPD_PROFILE_MAP.get(canonical, "balanced")
+        set_kde_power_profile(target_ppd)
+
     for pol in sf.glob("/sys/devices/system/cpu/cpufreq/policy*"):
         avail_govs = sf.read(pol / "scaling_available_governors").split()
         if "schedutil" in avail_govs:
@@ -245,18 +418,18 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
         cpus = sf.read(pol / "related_cpus")
         is_prime = "6" in cpus.split() or "7" in cpus.split()
 
-        if profile == "silent" and is_prime and avail_freqs:
+        if canonical == "silent" and is_prime and avail_freqs:
             # Cap Prime cluster around 2.9 GHz to keep passive heat very low.
             candidates = [f for f in avail_freqs if f <= 2_900_000]
             cap = candidates[-1] if candidates else avail_freqs[0]
             sf.write(pol / "scaling_max_freq", cap)
-        elif profile == "sustained" and is_prime and avail_freqs:
+        elif canonical == "sustained" and is_prime and avail_freqs:
             # Cap Prime cluster around 3.51 GHz to stay below the 3.8-4.09 GHz
             # voltage/heat cliff on passive-cooled long 3D gaming sessions.
             candidates = [f for f in avail_freqs if f <= 3_520_000]
             cap = candidates[-1] if candidates else avail_freqs[0]
             sf.write(pol / "scaling_max_freq", cap)
-        elif profile in ("gaming-cool", "gaming") and avail_freqs:
+        elif canonical in ("gaming-cool", "gaming") and avail_freqs:
             # Fanless GPU-first sweet-spot (aligned with armadaos-freedom SM8750
             # small underclock): cap Perf <= 2.75 GHz and Prime <= 3.07 GHz so
             # Oryon power draw does not starve Adreno 830 of thermal headroom.
@@ -264,7 +437,7 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
             candidates = [f for f in avail_freqs if f <= limit]
             cap = candidates[-1] if candidates else avail_freqs[0]
             sf.write(pol / "scaling_max_freq", cap)
-        elif profile == "extreme" and avail_freqs:
+        elif canonical == "extreme" and avail_freqs:
             # External cooler / max-FPS profile: keep Prime below the 3.8-4.09 GHz
             # efficiency cliff while letting Perf reach 3.32 GHz.
             limit = 3_520_000 if is_prime else 3_330_000
@@ -273,6 +446,14 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
             sf.write(pol / "scaling_max_freq", cap)
         elif hw_max:
             sf.write(pol / "scaling_max_freq", hw_max)
+
+    eas_path = sf.path("/proc/sys/kernel/sched_energy_aware")
+    if eas_path.exists():
+        eas_val = "1" if canonical in ("silent", "balanced") else "0"
+        try:
+            sf.write(eas_path, eas_val)
+        except OSError:
+            pass
 
     gpu_dir = find_gpu_devfreq(sf)
     if gpu_dir:
@@ -283,26 +464,56 @@ def apply_profile(sf: Sysfs, profile: str) -> None:
             # Always relax ceiling before raising floor, and floor before lowering ceiling.
             sf.write(gpu_dir / "min_freq", lo)
             sf.write(gpu_dir / "max_freq", hi)
-            if profile == "silent":
+            if canonical == "silent":
                 cap = next((f for f in freqs if f >= 832_000_000), hi)
                 sf.write(gpu_dir / "max_freq", cap)
-            elif profile == "balanced":
+            elif canonical == "balanced":
                 pass
-            elif profile == "gaming-cool":
+            elif canonical == "gaming-cool":
                 # Conservative fanless cap (443..900 MHz): avoids 1050/1100 MHz cliff.
                 cap_candidates = [f for f in freqs if f <= 900_000_000]
                 cap = cap_candidates[-1] if cap_candidates else hi
                 floor = next((f for f in freqs if f >= 443_000_000), lo)
                 sf.write(gpu_dir / "max_freq", cap)
                 sf.write(gpu_dir / "min_freq", min(floor, cap))
-            elif profile in ("gaming", "sustained", "performance"):
+            elif canonical in ("gaming", "sustained", "performance"):
                 # Full GPU headroom (443..1100 MHz) with 443 MHz floor.
                 floor = next((f for f in freqs if f >= 443_000_000), lo)
                 sf.write(gpu_dir / "min_freq", floor)
-            elif profile == "extreme":
+            elif canonical == "extreme":
                 # Raise GPU floor to 60% (~660 MHz) to prevent heavy UE5 frame drops.
                 floor = next((f for f in freqs if f >= 660_000_000), lo)
                 sf.write(gpu_dir / "min_freq", floor)
+
+
+def apply_gpu_cap(sf: Sysfs, target: str) -> None:
+    gpu_dir = find_gpu_devfreq(sf)
+    if not gpu_dir:
+        sys.stderr.write("opd-power: GPU devfreq node not found\n")
+        sys.exit(1)
+    freqs = sorted(int(x) for x in sf.read(gpu_dir / "available_frequencies").split() if x.isdigit())
+    if not freqs:
+        sys.stderr.write("opd-power: no available GPU frequencies\n")
+        sys.exit(1)
+
+    hi = freqs[-1]
+    if target == "auto":
+        sf.write(gpu_dir / "max_freq", hi)
+        print(f"GPU clock cap restored to auto (max {hi // 1_000_000} MHz)")
+        return
+
+    try:
+        want_hz = int(target) * 1_000_000
+    except ValueError:
+        sys.stderr.write(f"opd-power: invalid GPU cap '{target}' (use 'auto' or MHz integer)\n")
+        sys.exit(2)
+
+    snapped = min(freqs, key=lambda f: abs(f - want_hz))
+    cur_min = int(sf.read(gpu_dir / "min_freq", "0") or 0)
+    if cur_min > snapped:
+        sf.write(gpu_dir / "min_freq", snapped)
+    sf.write(gpu_dir / "max_freq", snapped)
+    print(f"GPU clock cap set to {snapped // 1_000_000} MHz")
 
 
 def apply_gpu_clock(sf: Sysfs, target: str) -> None:
@@ -379,11 +590,17 @@ def main() -> int:
     p_gpu = sub.add_parser("gpu-clock", help="Set GPU clock to 'auto' or lock to MHz (requires root)")
     p_gpu.add_argument("target", help="'auto' or frequency in MHz (e.g. 832, 900, 1100)")
 
+    p_gcap = sub.add_parser("gpu-cap", help="Cap GPU max clock to MHz or restore 'auto' (requires root)")
+    p_gcap.add_argument("target", help="'auto' or max frequency in MHz (e.g. 734, 832, 900)")
+
     p_bp = sub.add_parser("bypass", help="Toggle bypass charging via charge_control thresholds (requires root)")
     p_bp.add_argument("mode", choices=("on", "off"))
     p_bp.add_argument("--level", type=int, default=None, help="Hold percentage (55..100, default: current battery %%)")
 
     args = ap.parse_args()
+    if os.environ.get("PKEXEC_UID") and args.sysfs_root != "/":
+        sys.stderr.write("opd-power: --sysfs-root override is forbidden under pkexec\n")
+        return 1
     sf = Sysfs(args.sysfs_root)
 
     if args.cmd == "status":
@@ -396,6 +613,8 @@ def main() -> int:
         print(f"Applied profile: {args.name}")
     elif args.cmd == "gpu-clock":
         apply_gpu_clock(sf, args.target)
+    elif args.cmd == "gpu-cap":
+        apply_gpu_cap(sf, args.target)
     elif args.cmd == "bypass":
         apply_bypass(sf, args.mode, args.level)
     return 0

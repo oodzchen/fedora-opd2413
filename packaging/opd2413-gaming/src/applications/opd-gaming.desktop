@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OPD Gaming
+Name[zh_CN]=OPD 游戏控制
+Comment=Lightweight power, thermal, bypass-charging, and Game Mode control panel
+Comment[zh_CN]=OPD2413 性能档位、温控、旁路供电与游戏模式控制面板
+Icon=input-gamepad
+Exec=/usr/bin/opd-gaming
+Terminal=false
+Categories=Game;Settings;
+SingleMainWindow=true

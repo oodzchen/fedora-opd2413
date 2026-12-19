@@ -4,11 +4,13 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OPD_GAME="${ROOT}/packaging/opd2413-gaming/src/bin/opd-game"
+OPD_GAMING="${ROOT}/packaging/opd2413-gaming/src/bin/opd-gaming"
 OPD_POWER="${ROOT}/packaging/opd2413-gaming/src/bin/opd-power"
 STEAM_BIN="${ROOT}/packaging/opd2413-gaming/src/bin/steam"
 SESSION_SELECT="${ROOT}/packaging/opd2413-gaming/src/bin/steamos-session-select"
 GAMEMODE_SESSION="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-session"
 GAMEMODE_STEAM="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-steam"
+GAMEMODE_RESTORE_POWER="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-restore-power"
 GAMEMODE_BT_SYNC="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-bt-sync"
 GAMEMODE_HOTKEYS="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-hotkeys"
 GAMEMODE_TOUCHD="${ROOT}/packaging/opd2413-gaming/src/libexec/opd-gamemode-touchd"
@@ -22,8 +24,12 @@ bash -n "${STEAM_BIN}"
 bash -n "${SESSION_SELECT}"
 bash -n "${GAMEMODE_SESSION}"
 bash -n "${GAMEMODE_STEAM}"
+bash -n "${GAMEMODE_RESTORE_POWER}"
 bash -n "${SESSION_SWITCH}"
-python3 -m py_compile "${OPD_POWER}" "${GAMEMODE_BT_SYNC}" "${TURNIP_INST}" "${PROTON_INST}"
+python3 -m py_compile "${OPD_POWER}" "${OPD_GAMING}" "${GAMEMODE_BT_SYNC}" "${TURNIP_INST}" "${PROTON_INST}"
+
+# Isolate host user config during offline opd-game assertions
+export OPD_GAMING_CONF=/dev/null
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -857,5 +863,204 @@ test "$(cat "${HK_BL}/brightness")" = "2047"
 
 # Live read-only smoke test on real /sys
 python3 "${OPD_POWER}" status >/dev/null
+
+# 10. opd-power: power-saver alias, gpu-cap, status --json fields, pkexec guard
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile power-saver >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
+python3 - "${OPD_POWER}" "${TMP}" <<'PYEOF'
+import json, subprocess, sys
+opd_power, mock = sys.argv[1], sys.argv[2]
+
+def status_json():
+    out = subprocess.check_output([sys.executable, opd_power, "--sysfs-root", mock, "status", "--json"], text=True)
+    return json.loads(out)
+
+def set_profile(name):
+    subprocess.check_call([sys.executable, opd_power, "--sysfs-root", mock, "profile", name], stdout=subprocess.DEVNULL)
+
+def set_gpu_cap(val):
+    subprocess.check_call([sys.executable, opd_power, "--sysfs-root", mock, "gpu-cap", val], stdout=subprocess.DEVNULL)
+
+def set_active_tuned(val):
+    with open(f"{mock}/etc/tuned/active_profile", "w", encoding="utf-8") as f:
+        f.write(val + "\n")
+
+# Check effective_profile across all profiles
+set_active_tuned("powersave")
+set_profile("power-saver")
+d = status_json()
+assert d["effective_profile"] == "power-saver", d
+assert d["gpu_cap_mhz"] == 832, d
+assert d["bypass_active"] is False, d
+
+set_active_tuned("balanced")
+set_profile("balanced")
+d = status_json()
+assert d["effective_profile"] == "balanced", d
+assert d["gpu_cap_mhz"] is None, d
+
+set_active_tuned("throughput-performance")
+set_profile("gaming-cool")
+d = status_json()
+assert d["effective_profile"] == "gaming-cool", d
+assert d["gpu_cap_mhz"] == 900, d
+
+# gpu-cap preserves min_freq while lowering max_freq
+set_gpu_cap("832")
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/min_freq").read().strip() == "443000000"
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/max_freq").read().strip() == "832000000"
+
+# gpu-cap auto restores max_freq without clearing min_freq
+set_gpu_cap("auto")
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/min_freq").read().strip() == "443000000"
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/max_freq").read().strip() == "1100000000"
+d = status_json()
+assert d["effective_profile"] == "gaming", d
+assert d["gpu_cap_mhz"] is None, d
+
+set_profile("performance")
+d = status_json()
+assert d["effective_profile"] == "performance", d
+
+# gpu-cap clamps higher min_freq down to cap when needed
+set_profile("extreme")
+assert status_json()["effective_profile"] == "extreme"
+set_gpu_cap("443")
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/min_freq").read().strip() == "443000000"
+assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/max_freq").read().strip() == "443000000"
+
+# Restore gaming-cool + verify bypass_active
+set_profile("gaming-cool")
+with open(f"{mock}/sys/class/power_supply/qcom-battmgr-bat/charge_control_start_threshold", "w") as f:
+    f.write("79\n")
+with open(f"{mock}/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold", "w") as f:
+    f.write("80\n")
+assert status_json()["bypass_active"] is True
+PYEOF
+
+# PKEXEC_UID forbids --sysfs-root override
+rc=0
+PKEXEC_UID=1000 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status >/dev/null 2>&1 || rc=$?
+test "${rc}" -eq 1
+
+# 11. opd-power Polkit policy & rule
+python3 -c 'import xml.etree.ElementTree as ET; ET.parse("'"${ROOT}/packaging/opd2413-gaming/src/polkit/org.opd2413.power.policy"'")'
+grep -q 'org.opd2413.power.control' "${ROOT}/packaging/opd2413-gaming/src/polkit/org.opd2413.power.policy"
+grep -q '/usr/bin/opd-power' "${ROOT}/packaging/opd2413-gaming/src/polkit/org.opd2413.power.policy"
+grep -q 'org.opd2413.power.control' "${ROOT}/packaging/opd2413-gaming/src/polkit/60-opd2413-power.rules"
+grep -q 'subject.isInGroup("wheel")' "${ROOT}/packaging/opd2413-gaming/src/polkit/60-opd2413-power.rules"
+
+# 12. opd-game: --fps fallback inside Game Mode + gaming.conf DEFAULT_FPS_LIMIT
+GM_CONF="${TMP}/gaming.conf"
+printf 'DEFAULT_FPS_LIMIT=40\n' > "${GM_CONF}"
+
+out="$(OPD_GAMING_CONF="${GM_CONF}" env -u GAMESCOPE_WAYLAND_DISPLAY -u OPD_GAMEMODE_SESSION -u VKD3D_FRAME_RATE -u DXVK_FRAME_RATE OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run -- echo hi)"
+grep -q '^VKD3D_FRAME_RATE=40$' <<<"$out"
+grep -q '^DXVK_FRAME_RATE=40$' <<<"$out"
+
+out="$(OPD_GAMING_CONF="${GM_CONF}" env -u GAMESCOPE_WAYLAND_DISPLAY -u OPD_GAMEMODE_SESSION -u VKD3D_FRAME_RATE -u DXVK_FRAME_RATE OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" "${OPD_GAME}" --dry-run --fps-limit 60 -- echo hi)"
+grep -q '^VKD3D_FRAME_RATE=60$' <<<"$out"
+grep -q '^DXVK_FRAME_RATE=60$' <<<"$out"
+
+out="$(OPD_GAMING_CONF=/dev/null env -u GAMESCOPE_WAYLAND_DISPLAY -u VKD3D_FRAME_RATE -u DXVK_FRAME_RATE OPD_POWER_PROFILE_OVERRIDE=balanced OPD_TURNIP_DIR="${FAKE_TURNIP}" OPD_GAMEMODE_SESSION=1 "${OPD_GAME}" --dry-run --gamescope --fps 40 -- echo hi)"
+grep -q '^IN_OUTER_GAMESCOPE=1$' <<<"$out"
+grep -q '^VKD3D_FRAME_RATE=40$' <<<"$out"
+grep -q '^DXVK_FRAME_RATE=40$' <<<"$out"
+
+# 13. opd-gamemode-restore-power (success removes state, failure keeps state)
+RP_STATE="${TMP}/rp_state"
+RP_LOG="${TMP}/rp.log"
+mkdir -p "${RP_STATE}"
+cat > "${TMP}/fake_power_ok" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${RP_LOG}"
+exit 0
+EOF
+cat > "${TMP}/fake_power_fail" <<EOF
+#!/usr/bin/env bash
+echo "fail \$*" >> "${RP_LOG}"
+exit 1
+EOF
+chmod +x "${TMP}/fake_power_ok" "${TMP}/fake_power_fail"
+
+printf 'PREV_PROFILE=balanced\nPREV_GPU_CAP=832\n' > "${RP_STATE}/prev-power.state"
+: > "${RP_LOG}"
+OPD_GAMEMODE_STATE_DIR="${RP_STATE}" OPD_POWER_BIN="${TMP}/fake_power_ok" OPD_PKEXEC_BIN="" "${GAMEMODE_RESTORE_POWER}"
+test ! -e "${RP_STATE}/prev-power.state"
+grep -qx 'profile balanced' "${RP_LOG}"
+grep -qx 'gpu-cap 832' "${RP_LOG}"
+
+printf 'PREV_PROFILE=performance\nPREV_GPU_CAP=auto\n' > "${RP_STATE}/prev-power.state"
+: > "${RP_LOG}"
+OPD_GAMEMODE_STATE_DIR="${RP_STATE}" OPD_POWER_BIN="${TMP}/fake_power_fail" OPD_PKEXEC_BIN="" "${GAMEMODE_RESTORE_POWER}"
+test -f "${RP_STATE}/prev-power.state"
+grep -qx 'fail profile performance' "${RP_LOG}"
+
+# 14. Desktop files use system gamepad icon (no misleading Icon=steam)
+grep -qx 'Icon=input-gamepad' "${ROOT}/packaging/opd2413-gaming/src/applications/opd-gaming.desktop"
+grep -qx 'Icon=input-gamepad' "${ROOT}/packaging/opd2413-gaming/src/applications/opd2413-return-to-gamemode.desktop"
+! grep -q '^Icon=steam$' "${ROOT}/packaging/opd2413-gaming/src/applications/opd2413-return-to-gamemode.desktop"
+
+# 15. Headless Qt6 (PySide6) GUI smoke test for opd-gaming
+GUI_CONF="${TMP}/gui-gaming.conf"
+QT_QPA_PLATFORM=offscreen python3 - "${OPD_GAMING}" "${OPD_POWER}" "${TMP}" "${GUI_CONF}" <<'PYEOF'
+import importlib.machinery, importlib.util, pathlib, sys
+from PySide6 import QtWidgets
+
+gui_path, power_path, mock_root, conf_path = sys.argv[1], sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4])
+loader = importlib.machinery.SourceFileLoader("opd_gaming_mod", gui_path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+app = QtWidgets.QApplication([])
+win = mod.OpdGamingWindow(
+    sysfs_root=mock_root,
+    config_path=conf_path,
+    opd_power_path=power_path,
+    enable_dbus=False,
+)
+win.show()
+app.processEvents()
+
+# Initial profile matches mock sysfs (gaming-cool)
+assert win.profile_buttons["gaming-cool"].isChecked(), "expected gaming-cool selected"
+
+# "?" help popovers for power profiles and bypass charging render without clipping
+assert win.help_btn.text() == "?"
+assert win.bypass_help_btn.text() == "?"
+for btn, menu in (
+    (win.help_btn, win.profile_help_menu),
+    (win.bypass_help_btn, win.bypass_help_menu),
+):
+    win._show_popover(btn, menu)
+    app.processEvents()
+    hint = menu.sizeHint()
+    assert hint.width() >= 340, f"popover too narrow: {hint}"
+    assert hint.height() >= 100, f"popover too short: {hint}"
+    for lbl in menu._labels:
+        assert lbl.width() >= 300, f"label too narrow: {lbl.width()}"
+        need_h = lbl.heightForWidth(lbl.width())
+        assert lbl.height() >= need_h, f"label clipped: {lbl.height()} < {need_h} ({lbl.text()!r})"
+    menu.close()
+    app.processEvents()
+
+# Changing FPS limit writes DEFAULT_FPS_LIMIT=40 to temp config
+win.fps_buttons["40"].click()
+app.processEvents()
+conf = mod.read_gaming_conf(conf_path)
+assert conf.get("DEFAULT_FPS_LIMIT") == "40", conf
+
+# Toggling Game Mode auto-profile persists GAMEMODE_AUTO_PROFILE=1
+win.gm_auto_check.setChecked(True)
+app.processEvents()
+conf = mod.read_gaming_conf(conf_path)
+assert conf.get("GAMEMODE_AUTO_PROFILE") == "1", conf
+assert conf.get("GAMEMODE_PROFILE") == "gaming-cool", conf
+assert conf.get("GAMEMODE_RESTORE_PROFILE") == "1", conf
+
+win.close()
+PYEOF
 
 echo "PASS: opd2413-gaming offline tests"

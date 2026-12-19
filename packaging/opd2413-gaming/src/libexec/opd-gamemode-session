@@ -116,6 +116,79 @@ fi
 
 printf 'opd-gamemode-session: starting gamescope %s\n' "${GS_ARGS[*]}"
 
+CONF_FILE="${OPD_GAMING_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/opd2413/gaming.conf}"
+GAMEMODE_AUTO_PROFILE="0"
+GAMEMODE_PROFILE="gaming-cool"
+GAMEMODE_GPU_CAP="auto"
+GAMEMODE_RESTORE_PROFILE="1"
+if [[ -r "$CONF_FILE" ]]; then
+    while IFS='=' read -r _k _v; do
+        _k="${_k#"${_k%%[![:space:]]*}"}"
+        _k="${_k%"${_k##*[![:space:]]}"}"
+        [[ -z "$_k" || "$_k" == \#* ]] && continue
+        _v="${_v#"${_v%%[![:space:]]*}"}"
+        _v="${_v%"${_v##*[![:space:]]}"}"
+        _v="${_v#\"}"; _v="${_v%\"}"
+        _v="${_v#\'}"; _v="${_v%\'}"
+        case "$_k" in
+            GAMEMODE_AUTO_PROFILE)
+                [[ "$_v" == "0" || "$_v" == "1" ]] && GAMEMODE_AUTO_PROFILE="$_v"
+                ;;
+            GAMEMODE_PROFILE)
+                if [[ "$_v" =~ ^(silent|power-saver|balanced|sustained|gaming-cool|gaming|performance|extreme)$ ]]; then
+                    GAMEMODE_PROFILE="$_v"
+                fi
+                ;;
+            GAMEMODE_GPU_CAP)
+                if [[ "$_v" == "auto" || "$_v" =~ ^[1-9][0-9]*$ ]]; then
+                    GAMEMODE_GPU_CAP="$_v"
+                fi
+                ;;
+            GAMEMODE_RESTORE_PROFILE)
+                [[ "$_v" == "0" || "$_v" == "1" ]] && GAMEMODE_RESTORE_PROFILE="$_v"
+                ;;
+        esac
+    done < "$CONF_FILE"
+fi
+
+if [[ "$GAMEMODE_AUTO_PROFILE" == "1" && -x /usr/bin/opd-power ]] && command -v pkexec >/dev/null 2>&1; then
+    if [[ "$GAMEMODE_RESTORE_PROFILE" != "0" ]]; then
+        prev_prof="balanced"
+        prev_cap="auto"
+        if command -v python3 >/dev/null 2>&1; then
+            mapfile -t _prev < <(python3 - <<'PYEOF' 2>/dev/null || true
+import json, subprocess
+p = subprocess.run(["/usr/bin/opd-power", "status", "--json"], capture_output=True, text=True, timeout=3, check=False)
+if p.returncode == 0:
+    d = json.loads(p.stdout)
+    prof = d.get("effective_profile") or "balanced"
+    if prof not in ("silent", "power-saver", "balanced", "sustained", "gaming-cool", "gaming", "performance", "extreme"):
+        prof = "balanced"
+    cap = d.get("gpu_cap_mhz")
+    print(prof)
+    print(str(cap) if cap else "auto")
+PYEOF
+            )
+            if [[ "${#_prev[@]}" -ge 2 ]]; then
+                prev_prof="${_prev[0]}"
+                prev_cap="${_prev[1]}"
+            fi
+        fi
+        printf 'PREV_PROFILE=%s\nPREV_GPU_CAP=%s\n' "$prev_prof" "$prev_cap" > "${STATE_DIR}/prev-power.state"
+    else
+        rm -f "${STATE_DIR}/prev-power.state"
+    fi
+    if pkexec /usr/bin/opd-power profile "$GAMEMODE_PROFILE" >/dev/null 2>&1; then
+        printf 'opd-gamemode-session: applied power profile=%s\n' "$GAMEMODE_PROFILE"
+        if [[ "$GAMEMODE_GPU_CAP" =~ ^[1-9][0-9]*$ ]]; then
+            pkexec /usr/bin/opd-power gpu-cap "$GAMEMODE_GPU_CAP" >/dev/null 2>&1 || true
+            printf 'opd-gamemode-session: applied gpu cap=%s MHz\n' "$GAMEMODE_GPU_CAP"
+        fi
+    else
+        printf 'opd-gamemode-session: warning: failed to apply power profile=%s\n' "$GAMEMODE_PROFILE"
+    fi
+fi
+
 # Keep gamescope itself on the stable system Mesa driver; individual games
 # launched with opd-game opt into ~/.local/share/opd2413-turnip/default.
 ulimit -c 0 2>/dev/null || true

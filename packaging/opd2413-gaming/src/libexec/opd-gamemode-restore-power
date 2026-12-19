@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Restore power profile and optional GPU clock cap saved when entering Game Mode.
+set -euo pipefail
+
+STATE_DIR="${OPD_GAMEMODE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp/opd-gamemode-${UID}}/opd-gamemode}"
+STATE_FILE="${STATE_DIR}/prev-power.state"
+
+[[ -r "$STATE_FILE" ]] || exit 0
+
+PREV_PROFILE="balanced"
+PREV_GPU_CAP="auto"
+while IFS='=' read -r _k _v; do
+    _k="${_k#"${_k%%[![:space:]]*}"}"
+    _k="${_k%"${_k##*[![:space:]]}"}"
+    [[ -z "$_k" || "$_k" == \#* ]] && continue
+    _v="${_v#"${_v%%[![:space:]]*}"}"
+    _v="${_v%"${_v##*[![:space:]]}"}"
+    case "$_k" in
+        PREV_PROFILE)
+            if [[ "$_v" =~ ^(silent|power-saver|balanced|sustained|gaming-cool|gaming|performance|extreme)$ ]]; then
+                PREV_PROFILE="$_v"
+            fi
+            ;;
+        PREV_GPU_CAP)
+            if [[ "$_v" == "auto" || "$_v" =~ ^[1-9][0-9]*$ ]]; then
+                PREV_GPU_CAP="$_v"
+            fi
+            ;;
+    esac
+done < "$STATE_FILE"
+
+OPD_POWER_BIN="${OPD_POWER_BIN:-/usr/bin/opd-power}"
+OPD_PKEXEC_BIN="${OPD_PKEXEC_BIN-pkexec}"
+
+[[ -x "$OPD_POWER_BIN" ]] || exit 0
+
+run_power() {
+    if [[ "$EUID" -eq 0 || -z "$OPD_PKEXEC_BIN" ]]; then
+        timeout 4 "$OPD_POWER_BIN" "$@"
+    else
+        timeout 4 "$OPD_PKEXEC_BIN" "$OPD_POWER_BIN" "$@"
+    fi
+}
+
+if run_power profile "$PREV_PROFILE" >/dev/null 2>&1; then
+    if [[ "$PREV_GPU_CAP" =~ ^[1-9][0-9]*$ ]]; then
+        run_power gpu-cap "$PREV_GPU_CAP" >/dev/null 2>&1 || true
+    fi
+    rm -f "$STATE_FILE"
+    printf 'opd-gamemode-restore-power: restored profile=%s gpu_cap=%s\n' "$PREV_PROFILE" "$PREV_GPU_CAP" >&2
+else
+    printf 'opd-gamemode-restore-power: deferring restore (profile=%s gpu_cap=%s)\n' "$PREV_PROFILE" "$PREV_GPU_CAP" >&2
+fi

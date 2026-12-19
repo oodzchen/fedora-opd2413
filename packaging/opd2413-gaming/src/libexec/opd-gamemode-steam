@@ -570,6 +570,12 @@ PYEOF
     diag_pid=$!
 }
 
+cleanup_power() {
+    local restore_bin="${OPD_GAMEMODE_RESTORE_POWER_BIN:-/usr/libexec/opd2413/opd-gamemode-restore-power}"
+    [[ -x "$restore_bin" ]] || return 0
+    "$restore_bin" >&2 || true
+}
+
 forward_signal() {
     local sig_num="$1" sig_name="$2"
     pending_signal="$sig_num"
@@ -580,7 +586,7 @@ forward_signal() {
     fi
 }
 
-trap 'cleanup_diag; cleanup_hotkeys' EXIT
+trap 'cleanup_diag; cleanup_hotkeys; cleanup_power' EXIT
 trap 'forward_signal 15 TERM' TERM
 trap 'forward_signal 2 INT' INT
 trap 'forward_signal 1 HUP' HUP

@@ -13,6 +13,7 @@ Requires:       util-linux
 Requires:       systemd
 Requires:       systemd-udev
 Recommends:     libappindicator
+Recommends:     python3-pyside6
 
 %description
 Non-invasive gaming performance baseline for the OnePlus Pad 2 Pro (SM8750 /
@@ -27,6 +28,7 @@ opd-power telemetry/profile/bypass-charging CLI.
 
 %install
 install -D -m 0755 %{srcdir}/bin/opd-game %{buildroot}%{_bindir}/opd-game
+install -D -m 0755 %{srcdir}/bin/opd-gaming %{buildroot}%{_bindir}/opd-gaming
 install -D -m 0755 %{srcdir}/bin/opd-power %{buildroot}%{_bindir}/opd-power
 install -D -m 0755 %{srcdir}/bin/steam %{buildroot}%{_bindir}/steam
 install -D -m 0755 %{srcdir}/bin/steamos-session-select %{buildroot}%{_bindir}/steamos-session-select
@@ -34,6 +36,7 @@ install -D -m 0755 %{srcdir}/bin/steamos-priv-write %{buildroot}%{_bindir}/steam
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-bt-sync %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-bt-sync
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-hotkeys %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-hotkeys
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-touchd %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-touchd
+install -D -m 0755 %{srcdir}/libexec/opd-gamemode-restore-power %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-restore-power
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-session %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-session
 install -D -m 0755 %{srcdir}/libexec/opd-gamemode-steam %{buildroot}%{_libexecdir}/opd2413/opd-gamemode-steam
 install -D -m 0755 %{srcdir}/libexec/opd-session-switch %{buildroot}%{_libexecdir}/opd2413/opd-session-switch
@@ -42,8 +45,11 @@ install -D -m 0644 %{srcdir}/systemd-system/bluetooth.service.d/90-opd2413-bluet
 install -D -m 0644 %{srcdir}/systemd-system/opd2413-gamemode-touch.socket %{buildroot}%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.socket
 install -D -m 0644 %{srcdir}/systemd-system/opd2413-gamemode-touch.service %{buildroot}%{_prefix}/lib/systemd/system/opd2413-gamemode-touch.service
 install -D -m 0644 %{srcdir}/wayland-sessions/opd2413-gamemode.desktop %{buildroot}%{_datadir}/wayland-sessions/opd2413-gamemode.desktop
+install -D -m 0644 %{srcdir}/applications/opd-gaming.desktop %{buildroot}%{_datadir}/applications/opd-gaming.desktop
 install -D -m 0644 %{srcdir}/applications/opd2413-return-to-gamemode.desktop %{buildroot}%{_datadir}/applications/opd2413-return-to-gamemode.desktop
 install -D -m 0644 %{srcdir}/autostart/opd2413-session-switch-clear.desktop %{buildroot}%{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop
+install -D -m 0644 %{srcdir}/polkit/org.opd2413.power.policy %{buildroot}%{_datadir}/polkit-1/actions/org.opd2413.power.policy
+install -D -m 0644 %{srcdir}/polkit/60-opd2413-power.rules %{buildroot}%{_datadir}/polkit-1/rules.d/60-opd2413-power.rules
 install -D -m 0644 %{srcdir}/polkit/org.opd2413.session.policy %{buildroot}%{_datadir}/polkit-1/actions/org.opd2413.session.policy
 install -D -m 0644 %{srcdir}/polkit/60-opd2413-session-switch.rules %{buildroot}%{_datadir}/polkit-1/rules.d/60-opd2413-session-switch.rules
 install -D -m 0644 %{srcdir}/sysctl/60-opd2413-gaming.conf %{buildroot}%{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf
@@ -104,6 +110,7 @@ systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 
 %files
 %{_bindir}/opd-game
+%{_bindir}/opd-gaming
 %{_bindir}/opd-power
 %{_bindir}/steam
 %{_bindir}/steamos-session-select
@@ -113,6 +120,7 @@ systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 %{_libexecdir}/opd2413/opd-gamemode-bt-sync
 %{_libexecdir}/opd2413/opd-gamemode-hotkeys
 %{_libexecdir}/opd2413/opd-gamemode-touchd
+%{_libexecdir}/opd2413/opd-gamemode-restore-power
 %{_libexecdir}/opd2413/opd-gamemode-session
 %{_libexecdir}/opd2413/opd-gamemode-steam
 %{_libexecdir}/opd2413/opd-session-switch
@@ -122,8 +130,11 @@ systemctl try-restart bluetooth.service >/dev/null 2>&1 || :
 %{_prefix}/lib/systemd/system/opd2413-gamemode-touch.socket
 %{_prefix}/lib/systemd/system/opd2413-gamemode-touch.service
 %{_datadir}/wayland-sessions/opd2413-gamemode.desktop
+%{_datadir}/applications/opd-gaming.desktop
 %{_datadir}/applications/opd2413-return-to-gamemode.desktop
 %{_sysconfdir}/xdg/autostart/opd2413-session-switch-clear.desktop
+%{_datadir}/polkit-1/actions/org.opd2413.power.policy
+%{_datadir}/polkit-1/rules.d/60-opd2413-power.rules
 %{_datadir}/polkit-1/actions/org.opd2413.session.policy
 %{_datadir}/polkit-1/rules.d/60-opd2413-session-switch.rules
 %{_prefix}/lib/sysctl.d/60-opd2413-gaming.conf

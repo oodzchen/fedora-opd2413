@@ -423,9 +423,21 @@ if [[ "$DX12_OPT" -eq 1 ]]; then
     fi
 fi
 
-if [[ -n "$DX_FPS_LIMIT" ]]; then
-    export VKD3D_FRAME_RATE="$DX_FPS_LIMIT"
-    export DXVK_FRAME_RATE="$DX_FPS_LIMIT"
+CONF_FILE="${OPD_GAMING_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/opd2413/gaming.conf}"
+CONF_DEFAULT_FPS_LIMIT=""
+if [[ -r "$CONF_FILE" ]]; then
+    while IFS='=' read -r _k _v; do
+        _k="${_k#"${_k%%[![:space:]]*}"}"
+        _k="${_k%"${_k##*[![:space:]]}"}"
+        [[ -z "$_k" || "$_k" == \#* ]] && continue
+        _v="${_v#"${_v%%[![:space:]]*}"}"
+        _v="${_v%"${_v##*[![:space:]]}"}"
+        _v="${_v#\"}"; _v="${_v%\"}"
+        _v="${_v#\'}"; _v="${_v%\'}"
+        if [[ "$_k" == "DEFAULT_FPS_LIMIT" && "$_v" =~ ^[1-9][0-9]*$ ]]; then
+            CONF_DEFAULT_FPS_LIMIT="$_v"
+        fi
+    done < "$CONF_FILE"
 fi
 
 if [[ "$USE_WAYLAND" -eq 1 ]]; then
@@ -526,7 +538,12 @@ fi
 
 if [[ "$USE_GAMESCOPE" -eq 1 ]]; then
     if [[ "$IN_OUTER_GAMESCOPE" -eq 1 ]]; then
-        if [[ "$DRY_RUN" -eq 0 ]]; then
+        if [[ -z "$DX_FPS_LIMIT" && "$FPS_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+            DX_FPS_LIMIT="$FPS_LIMIT"
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                echo "opd-game: already inside gamescope session; mapping --fps ${FPS_LIMIT} to DX12/DX11 frame rate limit" >&2
+            fi
+        elif [[ "$DRY_RUN" -eq 0 ]]; then
             echo "opd-game: already inside gamescope session; skipping nested --gamescope" >&2
         fi
     else
@@ -553,6 +570,15 @@ if [[ "$USE_GAMESCOPE" -eq 1 ]]; then
         fi
         CMD=("${GS[@]}" -- "${CMD[@]}")
     fi
+fi
+
+if [[ -z "$DX_FPS_LIMIT" && -z "${VKD3D_FRAME_RATE:-}" && -z "${DXVK_FRAME_RATE:-}" && -n "$CONF_DEFAULT_FPS_LIMIT" ]]; then
+    DX_FPS_LIMIT="$CONF_DEFAULT_FPS_LIMIT"
+fi
+
+if [[ -n "$DX_FPS_LIMIT" ]]; then
+    export VKD3D_FRAME_RATE="$DX_FPS_LIMIT"
+    export DXVK_FRAME_RATE="$DX_FPS_LIMIT"
 fi
 
 if [[ -n "$CORE_LIST" ]] && command -v taskset >/dev/null 2>&1; then
