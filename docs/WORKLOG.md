@@ -3712,6 +3712,20 @@ mpv、Firefox 仍是软解（Fedora `ffmpeg-free` 的专利限制），用户选
   2. 构建并安装 **`opd2413-gaming-0.1-35.noarch.rpm`**（SHA-256 `73fc2b1a15c77b86be518e994a6d71e8c6cb0063b24553f0b676d21de2e743d3`）。
   3. `OPD_GAMEMODE_SESSION_DRY_RUN=1 /usr/libexec/opd2413/opd-gamemode-session` 输出 `gamescope=~/.local/bin/gamescope patched_dpu=1 force_composition=1 disable_ubwc=0`（`-F sgsr --force-composition --mangoapp`）；`sudo rpm -V`（7 包）零差异、`SELinux = Enforcing` 零 AVC、`KSHIM.CHO: 1 extent found`；`~/.config/opd2413/gaming.conf` 为 `DEFAULT_FPS_LIMIT=0` / `GAMEMODE_AUTO_PROFILE=1` / `GAMEMODE_PROFILE=gaming` / `GAMEMODE_RESTORE_PROFILE=1`。随后按用户要求提交并推送至 `origin/main`。
 
+### `opd2413-gaming-0.1-36` 统一 KDE 三档电源配置、`opd-gaming` 扁平化与桌面快捷图标替换（`2026-12-20`，预期与判据）
+
+- **改动范围与预期：**
+  1. [balanced/tuned.conf](../packaging/opd2413-gaming/src/tuned/balanced/tuned.conf) 与 [throughput-performance/tuned.conf](../packaging/opd2413-gaming/src/tuned/throughput-performance/tuned.conf)：将原通用 `gaming` 档并入 KDE `balanced`（`policy0=2745600`、`policy6=3072000`、GPU `443..1100 MHz`、`EAS=0`、`UFS clkscale_enable=0`），将原 `extreme` 档并入 KDE `throughput-performance`（`policy0=3321600`、`policy6=3513600`、GPU `660..1100 MHz`、`EAS=0`、`UFS clkscale_enable=0`），`powersave` 维持不变；移除旧 `gaming-cool` 与原 `3.53/4.09 GHz` `performance` 定义，全系统与 KDE 完全统一为 3 档。
+  2. [opd-power](../packaging/opd2413-gaming/src/bin/opd-power)、[opd-gamemode-session](../packaging/opd2413-gaming/src/libexec/opd-gamemode-session) 与 [opd-gamemode-restore-power](../packaging/opd2413-gaming/src/libexec/opd-gamemode-restore-power)：收敛标准档位为 `power-saver`/`balanced`/`performance`，同时保留旧名别名兼容（`silent`→`power-saver`，`gaming`/`gaming-cool`/`sustained`→`balanced`，`extreme`→`performance`）；默认 `GAMEMODE_PROFILE=balanced`。
+  3. [opd-gaming](../packaging/opd2413-gaming/src/bin/opd-gaming)：顶部档位按钮与 Game Mode 下拉菜单完全统一为 `[省电, 均衡, 性能]`，档位说明去除括号注释；移除所有 `QGroupBox` 分组标题、「GPU 上限」控件及底部分割线，所有表单行向下扁平排列（`性能档位` → `Game Mode 自动切档` → `旁路供电` → `默认帧率上限`）；「切换到 Game Mode」按钮加大（`minHeight=44`、`minWidth=240`、粗体 `+2pt`）、去掉图标、跟随系统 `Highlight` 配色高亮并水平居中；状态提示置于按钮下方居中显示。
+  4. [tests/gaming-test.sh](../tests/gaming-test.sh)：更新 `tuned.conf`、`opd-power` 三档及别名校验，新增无头 Qt6 布局顺序、无分组/无 GPU 上限/无底部分割线、按钮居中高亮以及旧 `gaming.conf` 名称归一化断言。
+- **装机与验证结果（`2026-12-20`，`离线通过` + 真机三档切换实测通过）：**
+  1. `tests/gaming-test.sh` 与 `tests/ufs-guard-test.sh` 全部通过。
+  2. 构建并安装 **`opd2413-gaming-0.1-36.noarch.rpm`**（SHA-256 `fbdfe3b4377df7de996e4b451a7159f7f7740e2868eb0ed6a95ed2d8808aeb01`）；确认 `/etc/tuned/profiles/` 下无 `.rpmnew`。
+  3. 桌面快捷方式已移除 `opd2413-return-to-gamemode.desktop` 并安装 `opd-gaming.desktop`（`0755`）；用户 `gaming.conf` 中 `GAMEMODE_PROFILE` 已归一化为 `balanced`。
+  4. 真机依次执行 `pkexec /usr/bin/opd-power profile performance|power-saver|balanced`：`performance`（`policy0<=3321`/`policy6<=3513`/`GPU 660..1100`/`clkscale=0 HS_GEAR5 wb=1`/`tuned=throughput-performance`）、`power-saver`（`policy6<=2841`/`GPU 160..832`/`clkscale=1`/`tuned=powersave`）、`balanced`（`policy0<=2745`/`policy6<=3072`/`GPU 443..1100`/`clkscale=0 HS_GEAR5 wb=1`/`tuned=balanced`，最终停驻）均精确生效，旁路阈值保持 `79%..80%`。
+  5. `rpm -V opd2413-gaming` 零差异、`SELinux = Enforcing`、零新增 AVC、`KSHIM.CHO: 1 extent found`。
+
 
 
 

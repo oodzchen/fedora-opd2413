@@ -17,9 +17,11 @@ while IFS='=' read -r _k _v; do
     _v="${_v%"${_v##*[![:space:]]}"}"
     case "$_k" in
         PREV_PROFILE)
-            if [[ "$_v" =~ ^(silent|power-saver|balanced|sustained|gaming-cool|gaming|performance|extreme)$ ]]; then
-                PREV_PROFILE="$_v"
-            fi
+            case "$_v" in
+                silent|power-saver)                    PREV_PROFILE="power-saver" ;;
+                balanced|gaming|gaming-cool|sustained) PREV_PROFILE="balanced" ;;
+                performance|extreme)                   PREV_PROFILE="performance" ;;
+            esac
             ;;
         PREV_GPU_CAP)
             if [[ "$_v" == "auto" || "$_v" =~ ^[1-9][0-9]*$ ]]; then

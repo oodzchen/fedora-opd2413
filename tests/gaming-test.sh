@@ -169,27 +169,41 @@ for name in ("throughput-performance", "balanced", "powersave"):
     assert cp.has_section("sysctl") and set(cp.options("sysctl")) == {"kernel.sched_energy_aware"}, (
         f"{name} sysctl section must only manage kernel.sched_energy_aware"
     )
-    expected_eas = "0" if name == "throughput-performance" else "1"
+    expected_eas = "1" if name == "powersave" else "0"
     assert cp.get("sysctl", "kernel.sched_energy_aware") == expected_eas
 
 tp = configparser.ConfigParser()
 tp.optionxform = str
 tp.read(root / "throughput-performance" / "tuned.conf")
-assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "3532800"
-assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "4089600"
+assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "3321600"
+assert tp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "3513600"
 assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/max_freq") == "1100000000"
-assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "443000000"
+assert tp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "660000000"
 assert tp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
 assert tp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
 assert tp.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "0"
 
-for bal_name in ("balanced", "powersave"):
-    bp = configparser.ConfigParser()
-    bp.optionxform = str
-    bp.read(root / bal_name / "tuned.conf")
-    assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
-    assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
-    assert bp.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "1"
+bp = configparser.ConfigParser()
+bp.optionxform = str
+bp.read(root / "balanced" / "tuned.conf")
+assert bp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "2745600"
+assert bp.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "3072000"
+assert bp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/max_freq") == "1100000000"
+assert bp.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "443000000"
+assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
+assert bp.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
+assert bp.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "0"
+
+ps = configparser.ConfigParser()
+ps.optionxform = str
+ps.read(root / "powersave" / "tuned.conf")
+assert ps.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "3532800"
+assert ps.get("sysfs", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq") == "2841600"
+assert ps.get("sysfs", "/sys/class/devfreq/3d00000.gpu/min_freq") == "160000000"
+assert ps.get("sysfs", "/sys/class/devfreq/3d00000.gpu/max_freq") == "832000000"
+assert ps.get("sysfs", "/sys/class/devfreq/1d84000.ufs/governor") == "simple_ondemand"
+assert ps.get("sysfs", "/sys/class/devfreq/1d84000.ufs/polling_interval") == "20"
+assert ps.get("sysfs", "/sys/bus/platform/devices/1d84000.ufs/clkscale_enable") == "1"
 PYEOF
 
 # 1d. Validate memory/zram/UFS config files
@@ -282,41 +296,47 @@ echo "33554432" > "${TMP}/proc/sys/net/core/rmem_max"
 echo "throughput-performance" > "${TMP}/etc/tuned/active_profile"
 touch "${TMP}/dev/ntsync"
 
-# Fanless safety: performance and extreme profiles must keep policy6 on schedutil
+# Fanless safety: canonical 3 profiles must keep policy6 on schedutil
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile performance >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" = "schedutil"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3321600"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/polling_interval")" = "16"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "660000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
 test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
 test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/polling_interval")" = "20"
 test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
 
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile silent >/dev/null
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile balanced >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
+
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile power-saver >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
 test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
 test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/polling_interval")" = "20"
 test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile sustained >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3513600"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
-test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
+# Legacy profile aliases map cleanly onto the 3 canonical profiles
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile silent >/dev/null
+test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "2841600"
+test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "832000000"
+test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming-cool >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "900000000"
-test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
-
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile gaming >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
-test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
+for legacy_bal in gaming gaming-cool sustained; do
+    python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile "${legacy_bal}" >/dev/null
+    test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "2745600"
+    test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "3072000"
+    test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "443000000"
+    test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
+    test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
+done
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile extreme >/dev/null
 test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor")" = "schedutil"
@@ -325,14 +345,6 @@ test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" =
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "660000000"
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
 test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "0"
-
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" profile balanced >/dev/null
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")" = "3532800"
-test "$(cat "${TMP}/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")" = "4089600"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "160000000"
-test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/max_freq")" = "1100000000"
-test "$(cat "${TMP}/sys/class/devfreq/1d84000.ufs/governor")" = "simple_ondemand"
-test "$(cat "${TMP}/sys/bus/platform/devices/1d84000.ufs/clkscale_enable")" = "1"
 
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" gpu-clock 830 >/dev/null
 test "$(cat "${TMP}/sys/class/devfreq/3d00000.gpu/min_freq")" = "832000000"
@@ -358,7 +370,7 @@ python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"ntsync_pr
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"max_map_count": "2147483642"'
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"kde_profile": "performance"'
 python3 "${OPD_POWER}" --sysfs-root "${TMP}" status --json | grep -q '"device": "1d84000.ufs"'
-python3 "${OPD_POWER}" --sysfs-root "${TMP}" status | grep -q '^UFS (1d84000.ufs): .*clkscale=1 HS_GEAR2 wb=0$'
+python3 "${OPD_POWER}" --sysfs-root "${TMP}" status | grep -q '^UFS (1d84000.ufs): .*clkscale=0 HS_GEAR2 wb=0$'
 
 # 3. Game Mode outer gamescope / mangohud / webhelper guards & steamos-session-select
 FAKE_OVERLAY="${TMP}/gameoverlayrenderer.so"
@@ -988,7 +1000,7 @@ def set_active_tuned(val):
     with open(f"{mock}/etc/tuned/active_profile", "w", encoding="utf-8") as f:
         f.write(val + "\n")
 
-# Check effective_profile across all profiles
+# Check effective_profile across the 3 canonical profiles (+ legacy aliases)
 set_active_tuned("powersave")
 set_profile("power-saver")
 d = status_json()
@@ -1002,11 +1014,8 @@ d = status_json()
 assert d["effective_profile"] == "balanced", d
 assert d["gpu_cap_mhz"] is None, d
 
-set_active_tuned("throughput-performance")
-set_profile("gaming-cool")
-d = status_json()
-assert d["effective_profile"] == "gaming-cool", d
-assert d["gpu_cap_mhz"] == 900, d
+set_profile("gaming")
+assert status_json()["effective_profile"] == "balanced"
 
 # gpu-cap preserves min_freq while lowering max_freq
 set_gpu_cap("832")
@@ -1018,22 +1027,24 @@ set_gpu_cap("auto")
 assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/min_freq").read().strip() == "443000000"
 assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/max_freq").read().strip() == "1100000000"
 d = status_json()
-assert d["effective_profile"] == "gaming", d
+assert d["effective_profile"] == "balanced", d
 assert d["gpu_cap_mhz"] is None, d
 
+set_active_tuned("throughput-performance")
 set_profile("performance")
 d = status_json()
 assert d["effective_profile"] == "performance", d
 
 # gpu-cap clamps higher min_freq down to cap when needed
 set_profile("extreme")
-assert status_json()["effective_profile"] == "extreme"
+assert status_json()["effective_profile"] == "performance"
 set_gpu_cap("443")
 assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/min_freq").read().strip() == "443000000"
 assert open(f"{mock}/sys/class/devfreq/3d00000.gpu/max_freq").read().strip() == "443000000"
 
-# Restore gaming-cool + verify bypass_active
-set_profile("gaming-cool")
+# Restore balanced + verify bypass_active
+set_active_tuned("balanced")
+set_profile("balanced")
 with open(f"{mock}/sys/class/power_supply/qcom-battmgr-bat/charge_control_start_threshold", "w") as f:
     f.write("79\n")
 with open(f"{mock}/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold", "w") as f:
@@ -1108,7 +1119,7 @@ grep -qx 'Icon=input-gamepad' "${ROOT}/packaging/opd2413-gaming/src/applications
 GUI_CONF="${TMP}/gui-gaming.conf"
 QT_QPA_PLATFORM=offscreen python3 - "${OPD_GAMING}" "${OPD_POWER}" "${TMP}" "${GUI_CONF}" <<'PYEOF'
 import importlib.machinery, importlib.util, pathlib, sys
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 gui_path, power_path, mock_root, conf_path = sys.argv[1], sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4])
 loader = importlib.machinery.SourceFileLoader("opd_gaming_mod", gui_path)
@@ -1126,8 +1137,46 @@ win = mod.OpdGamingWindow(
 win.show()
 app.processEvents()
 
-# Initial profile matches mock sysfs (gaming-cool)
-assert win.profile_buttons["gaming-cool"].isChecked(), "expected gaming-cool selected"
+# Exact 3 unified profiles across top buttons and Game Mode dropdown
+expected_keys = ["power-saver", "balanced", "performance"]
+expected_labels = ["省电", "均衡", "性能"]
+assert list(win.profile_buttons.keys()) == expected_keys, list(win.profile_buttons.keys())
+assert [win.gm_profile_combo.itemData(i) for i in range(win.gm_profile_combo.count())] == expected_keys
+assert [win.gm_profile_combo.itemText(i) for i in range(win.gm_profile_combo.count())] == expected_labels
+
+# Flat layout: no QGroupBox, no gpu_cap_buttons, no main-window HLine divider
+assert len(win.findChildren(QtWidgets.QGroupBox)) == 0, "expected no QGroupBox"
+assert not hasattr(win, "gpu_cap_buttons"), "expected gpu_cap_buttons removed"
+popover_menus = (win.profile_help_menu, win.bypass_help_menu)
+main_hlines = [
+    f for f in win.findChildren(QtWidgets.QFrame)
+    if f.frameShape() == QtWidgets.QFrame.Shape.HLine
+    and not any(m.isAncestorOf(f) for m in popover_menus)
+]
+assert len(main_hlines) == 0, f"unexpected main-window HLine frames: {main_hlines}"
+
+# Vertical order: profile -> Game Mode auto-profile -> bypass -> FPS -> Game Mode CTA
+y_of = lambda w: w.mapTo(win, QtCore.QPoint(0, 0)).y()
+assert y_of(win.profile_buttons["balanced"]) < y_of(win.gm_profile_combo)
+assert y_of(win.gm_profile_combo) < y_of(win.bypass_check)
+assert y_of(win.bypass_check) < y_of(win.fps_buttons["0"])
+assert y_of(win.fps_buttons["0"]) < y_of(win.gamemode_btn)
+
+# Game Mode CTA button is large, highlighted, icon-free, and horizontally centered
+assert win.gamemode_btn.icon().isNull(), "expected no icon on gamemode_btn"
+assert "background-color:" in win.gamemode_btn.styleSheet()
+assert win.gamemode_btn.height() >= 40, win.gamemode_btn.height()
+assert win.gamemode_btn.width() >= 220, win.gamemode_btn.width()
+cta_center = win.gamemode_btn.mapTo(win, QtCore.QPoint(0, 0)).x() + win.gamemode_btn.width() / 2.0
+assert abs(cta_center - win.width() / 2.0) <= 2.0, (cta_center, win.width())
+
+# Profile help rows contain no parenthetical annotations
+for heading, desc in mod.PROFILE_HELP_ROWS:
+    for ch in ("（", "）", "(", ")"):
+        assert ch not in heading and ch not in desc, (heading, desc)
+
+# Initial profile matches mock sysfs (balanced)
+assert win.profile_buttons["balanced"].isChecked(), "expected balanced selected"
 
 # "?" help popovers for power profiles and bypass charging render without clipping
 assert win.help_btn.text() == "?"
@@ -1154,9 +1203,9 @@ app.processEvents()
 conf = mod.read_gaming_conf(conf_path)
 assert conf.get("DEFAULT_FPS_LIMIT") == "40", conf
 
-# Default universal Game Mode auto-profile is enabled and points to "gaming"
+# Default universal Game Mode auto-profile is enabled and points to "balanced"
 assert win.gm_auto_check.isChecked(), "expected GAMEMODE_AUTO_PROFILE default checked"
-assert win.gm_profile_combo.currentData() == "gaming", win.gm_profile_combo.currentData()
+assert win.gm_profile_combo.currentData() == "balanced", win.gm_profile_combo.currentData()
 
 # Toggling Game Mode auto-profile off then back on persists expected defaults
 win.gm_auto_check.setChecked(False)
@@ -1167,10 +1216,22 @@ win.gm_auto_check.setChecked(True)
 app.processEvents()
 conf = mod.read_gaming_conf(conf_path)
 assert conf.get("GAMEMODE_AUTO_PROFILE") == "1", conf
-assert conf.get("GAMEMODE_PROFILE") == "gaming", conf
+assert conf.get("GAMEMODE_PROFILE") == "balanced", conf
 assert conf.get("GAMEMODE_RESTORE_PROFILE") == "1", conf
-
 win.close()
+
+# Legacy gaming.conf profile names normalize cleanly on load
+for raw_name, expected in (("gaming", "balanced"), ("extreme", "performance"), ("silent", "power-saver")):
+    legacy_conf = conf_path.with_name(f"legacy-{raw_name}.conf")
+    legacy_conf.write_text(f"GAMEMODE_AUTO_PROFILE=1\nGAMEMODE_PROFILE={raw_name}\n", encoding="utf-8")
+    w2 = mod.OpdGamingWindow(
+        sysfs_root=mock_root,
+        config_path=legacy_conf,
+        opd_power_path=power_path,
+        enable_dbus=False,
+    )
+    assert w2.gm_profile_combo.currentData() == expected, (raw_name, w2.gm_profile_combo.currentData())
+    w2.close()
 PYEOF
 
 echo "PASS: opd2413-gaming offline tests"

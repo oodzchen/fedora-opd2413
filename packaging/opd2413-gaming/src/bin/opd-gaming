@@ -23,18 +23,13 @@ DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
 PROFILE_ITEMS = [
     ("power-saver", "省电"),
     ("balanced", "均衡"),
-    ("gaming-cool", "低温游戏"),
     ("performance", "性能"),
-    ("extreme", "极限"),
 ]
 
 PROFILE_HELP_ROWS = [
-    ("省电（同步 KDE）", "大核 ≤2.84 GHz，GPU ≤832 MHz，开启能耗调度（EAS），静音低耗。"),
-    ("均衡（同步 KDE）", "CPU/GPU 全频按需调度（EAS），日常桌面默认。"),
-    ("游戏（通用推荐）", "小核 ≤2.75 / 大核 ≤3.07 GHz，GPU 443–1100 MHz 按需满血，兼顾 2D/3D 全游戏性能与控温。"),
-    ("低温游戏", "小核 ≤2.75 / 大核 ≤3.07 GHz，GPU 443–900 MHz，避开高压热墙，无风扇长时稳帧。"),
-    ("性能（同步 KDE）", "CPU 3.53/4.09 GHz，GPU 443–1100 MHz，关闭 EAS，满血短时峰值。"),
-    ("极限（背夹散热）", "小核 ≤3.32 / 大核 ≤3.51 GHz，GPU 660–1100 MHz，外接散热器专用。"),
+    ("省电", "大核 ≤2.84 GHz，GPU 160–832 MHz，开启能耗调度与 UFS 降频，静音省电。"),
+    ("均衡", "小核 ≤2.75 / 大核 ≤3.07 GHz，GPU 443–1100 MHz，UFS 满速，兼顾日常与无风扇全游戏稳帧。"),
+    ("性能", "小核 ≤3.32 / 大核 ≤3.51 GHz，GPU 660–1100 MHz，UFS 满速，重负载与散热背夹高帧率。"),
 ]
 
 BYPASS_HELP_ROWS = [
@@ -44,32 +39,13 @@ BYPASS_HELP_ROWS = [
 ]
 
 PROFILE_LABELS = {
-    "silent": "省电",
     "power-saver": "省电",
     "balanced": "均衡",
-    "gaming-cool": "低温游戏",
-    "gaming": "游戏",
-    "sustained": "长时性能",
     "performance": "性能",
-    "extreme": "极限",
     "custom": "自定义",
 }
 
-GAMEMODE_PROFILE_ITEMS = [
-    ("gaming", "游戏"),
-    ("gaming-cool", "低温游戏"),
-    ("performance", "性能"),
-    ("extreme", "极限"),
-    ("balanced", "均衡"),
-    ("power-saver", "省电"),
-]
-
-GPU_CAP_ITEMS = [
-    ("auto", "自动"),
-    ("900", "900"),
-    ("832", "832"),
-    ("734", "734 MHz"),
-]
+GAMEMODE_PROFILE_ITEMS = list(PROFILE_ITEMS)
 
 FPS_LIMIT_ITEMS = [
     ("0", "不限"),
@@ -138,7 +114,6 @@ def write_gaming_conf(path: Path, updates: dict[str, str]) -> None:
         "DEFAULT_FPS_LIMIT",
         "GAMEMODE_AUTO_PROFILE",
         "GAMEMODE_PROFILE",
-        "GAMEMODE_GPU_CAP",
         "GAMEMODE_RESTORE_PROFILE",
     ]
     lines: list[str] = []
@@ -181,7 +156,7 @@ class OpdGamingWindow(QtWidgets.QWidget):
 
         self.setWindowTitle("OPD 游戏控制")
         self.setWindowIcon(load_gamepad_icon())
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
 
         self._build_ui()
         self._load_conf_to_ui()
@@ -256,166 +231,174 @@ class OpdGamingWindow(QtWidgets.QWidget):
 
         root.addWidget(strip)
 
-        # 2. Power profile selector + collapsible "?" help panel
-        prof_box = QtWidgets.QWidget(self)
-        prof_layout = QtWidgets.QVBoxLayout(prof_box)
-        prof_layout.setContentsMargins(0, 0, 0, 0)
-        prof_layout.setSpacing(6)
+        # 2. Flat form rows (no QGroupBox, no titles, no bottom divider)
+        form_grid = QtWidgets.QGridLayout()
+        form_grid.setContentsMargins(2, 4, 2, 0)
+        form_grid.setHorizontalSpacing(12)
+        form_grid.setVerticalSpacing(12)
 
-        prof_hdr = QtWidgets.QHBoxLayout()
-        prof_hdr.setSpacing(6)
-        lbl_prof = QtWidgets.QLabel("性能档位", prof_box)
-        f_hdr = lbl_prof.font()
-        f_hdr.setBold(True)
-        lbl_prof.setFont(f_hdr)
-        prof_hdr.addWidget(lbl_prof)
-
-        self.profile_note_label = QtWidgets.QLabel("", prof_box)
-        f_note = self.profile_note_label.font()
-        f_note.setPointSize(max(8, f_note.pointSize() - 1))
-        self.profile_note_label.setFont(f_note)
-        self.profile_note_label.setEnabled(False)
-        self.profile_note_label.setVisible(False)
-        prof_hdr.addWidget(self.profile_note_label)
-        prof_hdr.addStretch(1)
-
-        self.help_btn = self._make_help_button("查看各档位说明", prof_box)
-        self.profile_help_menu = self._build_help_popover("性能档位说明", PROFILE_HELP_ROWS, self)
-        self.help_btn.clicked.connect(lambda: self._show_popover(self.help_btn, self.profile_help_menu))
-        prof_hdr.addWidget(self.help_btn)
-        prof_layout.addLayout(prof_hdr)
-
+        # Row 0: Power profile selector (3 unified profiles + "?" help popover)
+        lbl_prof = QtWidgets.QLabel("性能档位", self)
+        form_grid.addWidget(lbl_prof, 0, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        prof_col = QtWidgets.QVBoxLayout()
+        prof_col.setSpacing(4)
         btn_row = QtWidgets.QHBoxLayout()
         btn_row.setSpacing(6)
         self.profile_group = QtWidgets.QButtonGroup(self)
         self.profile_group.setExclusive(True)
         self.profile_buttons: dict[str, QtWidgets.QPushButton] = {}
         for key, label in PROFILE_ITEMS:
-            btn = QtWidgets.QPushButton(label, prof_box)
+            btn = QtWidgets.QPushButton(label, self)
             btn.setCheckable(True)
             btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _checked, p=key: self._on_profile_clicked(p))
             self.profile_group.addButton(btn)
             self.profile_buttons[key] = btn
             btn_row.addWidget(btn)
-        prof_layout.addLayout(btn_row)
+        self.help_btn = self._make_help_button("查看各档位说明", self)
+        self.profile_help_menu = self._build_help_popover("性能档位说明", PROFILE_HELP_ROWS, self)
+        self.help_btn.clicked.connect(lambda: self._show_popover(self.help_btn, self.profile_help_menu))
+        btn_row.addWidget(self.help_btn)
+        prof_col.addLayout(btn_row)
 
-        root.addWidget(prof_box)
+        self.profile_note_label = QtWidgets.QLabel("", self)
+        f_note = self.profile_note_label.font()
+        f_note.setPointSize(max(8, f_note.pointSize() - 1))
+        self.profile_note_label.setFont(f_note)
+        self.profile_note_label.setEnabled(False)
+        self.profile_note_label.setVisible(False)
+        prof_col.addWidget(self.profile_note_label)
+        form_grid.addLayout(prof_col, 0, 1)
 
-        # 3. Thermal & Power section
-        tp_group = QtWidgets.QGroupBox("温控与供电", self)
-        tp_grid = QtWidgets.QGridLayout(tp_group)
-        tp_grid.setContentsMargins(12, 10, 12, 10)
-        tp_grid.setHorizontalSpacing(10)
-        tp_grid.setVerticalSpacing(8)
+        # Row 1: Game Mode auto-profile directly under power profile
+        form_grid.addWidget(QtWidgets.QLabel("Game Mode 自动切档", self), 1, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        auto_row = QtWidgets.QHBoxLayout()
+        auto_row.setSpacing(8)
+        self.gm_auto_check = QtWidgets.QCheckBox("启用", self)
+        self.gm_auto_check.toggled.connect(self._on_gamemode_conf_changed)
+        self.gm_profile_combo = QtWidgets.QComboBox(self)
+        for key, label in GAMEMODE_PROFILE_ITEMS:
+            self.gm_profile_combo.addItem(label, key)
+        self.gm_profile_combo.currentIndexChanged.connect(self._on_gamemode_conf_changed)
+        self.gm_restore_check = QtWidgets.QCheckBox("退出恢复", self)
+        self.gm_restore_check.toggled.connect(self._on_gamemode_conf_changed)
+        auto_row.addWidget(self.gm_auto_check)
+        auto_row.addWidget(self.gm_profile_combo)
+        auto_row.addWidget(self.gm_restore_check)
+        auto_row.addStretch(1)
+        form_grid.addLayout(auto_row, 1, 1)
 
-        tp_grid.addWidget(QtWidgets.QLabel("GPU 上限", tp_group), 0, 0)
-        gpu_row = QtWidgets.QHBoxLayout()
-        gpu_row.setSpacing(6)
-        self.gpu_cap_group = QtWidgets.QButtonGroup(self)
-        self.gpu_cap_group.setExclusive(True)
-        self.gpu_cap_buttons: dict[str, QtWidgets.QPushButton] = {}
-        for key, label in GPU_CAP_ITEMS:
-            btn = QtWidgets.QPushButton(label, tp_group)
-            btn.setCheckable(True)
-            btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
-            btn.clicked.connect(lambda _checked, cap=key: self._on_gpu_cap_clicked(cap))
-            self.gpu_cap_group.addButton(btn)
-            self.gpu_cap_buttons[key] = btn
-            gpu_row.addWidget(btn)
-        tp_grid.addLayout(gpu_row, 0, 1)
-
-        tp_grid.addWidget(QtWidgets.QLabel("旁路供电", tp_group), 1, 0)
+        # Row 2: Bypass charging
+        form_grid.addWidget(QtWidgets.QLabel("旁路供电", self), 2, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        bp_col = QtWidgets.QVBoxLayout()
+        bp_col.setSpacing(4)
         bp_row = QtWidgets.QHBoxLayout()
         bp_row.setSpacing(8)
-        self.bypass_check = QtWidgets.QCheckBox("开启", tp_group)
+        self.bypass_check = QtWidgets.QCheckBox("开启", self)
         self.bypass_check.toggled.connect(self._on_bypass_edited)
-        self.bypass_spin = QtWidgets.QSpinBox(tp_group)
+        self.bypass_spin = QtWidgets.QSpinBox(self)
         self.bypass_spin.setRange(55, 100)
         self.bypass_spin.setValue(80)
         self.bypass_spin.setSuffix("%")
         self.bypass_spin.valueChanged.connect(self._on_bypass_edited)
-        self.bypass_apply_btn = QtWidgets.QPushButton("应用", tp_group)
+        self.bypass_apply_btn = QtWidgets.QPushButton("应用", self)
         self.bypass_apply_btn.setEnabled(False)
         self.bypass_apply_btn.clicked.connect(self._on_bypass_apply)
         bp_row.addWidget(self.bypass_check)
         bp_row.addWidget(self.bypass_spin)
         bp_row.addWidget(self.bypass_apply_btn)
         bp_row.addStretch(1)
-        self.bypass_help_btn = self._make_help_button("查看旁路供电说明", tp_group)
+        self.bypass_help_btn = self._make_help_button("查看旁路供电说明", self)
         self.bypass_help_menu = self._build_help_popover("旁路供电说明", BYPASS_HELP_ROWS, self)
         self.bypass_help_btn.clicked.connect(lambda: self._show_popover(self.bypass_help_btn, self.bypass_help_menu))
         bp_row.addWidget(self.bypass_help_btn)
-        tp_grid.addLayout(bp_row, 1, 1)
+        bp_col.addLayout(bp_row)
 
-        self.bypass_hint_label = QtWidgets.QLabel("当前电量低于 55%，开启后将先充至 55%", tp_group)
+        self.bypass_hint_label = QtWidgets.QLabel("当前电量低于 55%，开启后将先充至 55%", self)
         f_hint = self.bypass_hint_label.font()
         f_hint.setPointSize(max(8, f_hint.pointSize() - 1))
         self.bypass_hint_label.setFont(f_hint)
         self.bypass_hint_label.setEnabled(False)
         self.bypass_hint_label.setVisible(False)
-        tp_grid.addWidget(self.bypass_hint_label, 2, 1)
-        tp_grid.setColumnStretch(1, 1)
+        bp_col.addWidget(self.bypass_hint_label)
+        form_grid.addLayout(bp_col, 2, 1)
 
-        root.addWidget(tp_group)
-
-        # 4. Gaming & Game Mode section
-        gm_group = QtWidgets.QGroupBox("游戏与 Game Mode", self)
-        gm_grid = QtWidgets.QGridLayout(gm_group)
-        gm_grid.setContentsMargins(12, 10, 12, 10)
-        gm_grid.setHorizontalSpacing(10)
-        gm_grid.setVerticalSpacing(8)
-
-        gm_grid.addWidget(QtWidgets.QLabel("默认帧率上限", gm_group), 0, 0)
+        # Row 3: Default FPS limit
+        form_grid.addWidget(QtWidgets.QLabel("默认帧率上限", self), 3, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         fps_row = QtWidgets.QHBoxLayout()
         fps_row.setSpacing(6)
         self.fps_group = QtWidgets.QButtonGroup(self)
         self.fps_group.setExclusive(True)
         self.fps_buttons: dict[str, QtWidgets.QPushButton] = {}
         for key, label in FPS_LIMIT_ITEMS:
-            btn = QtWidgets.QPushButton(label, gm_group)
+            btn = QtWidgets.QPushButton(label, self)
             btn.setCheckable(True)
             btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _checked, val=key: self._on_fps_clicked(val))
             self.fps_group.addButton(btn)
             self.fps_buttons[key] = btn
             fps_row.addWidget(btn)
-        gm_grid.addLayout(fps_row, 0, 1)
+        form_grid.addLayout(fps_row, 3, 1)
+        form_grid.setColumnStretch(1, 1)
 
-        gm_grid.addWidget(QtWidgets.QLabel("进 Game Mode 自动切档", gm_group), 1, 0)
-        auto_row = QtWidgets.QHBoxLayout()
-        auto_row.setSpacing(8)
-        self.gm_auto_check = QtWidgets.QCheckBox("启用", gm_group)
-        self.gm_auto_check.toggled.connect(self._on_gamemode_conf_changed)
-        self.gm_profile_combo = QtWidgets.QComboBox(gm_group)
-        for key, label in GAMEMODE_PROFILE_ITEMS:
-            self.gm_profile_combo.addItem(label, key)
-        self.gm_profile_combo.currentIndexChanged.connect(self._on_gamemode_conf_changed)
-        self.gm_restore_check = QtWidgets.QCheckBox("退出恢复", gm_group)
-        self.gm_restore_check.toggled.connect(self._on_gamemode_conf_changed)
-        auto_row.addWidget(self.gm_auto_check)
-        auto_row.addWidget(self.gm_profile_combo)
-        auto_row.addWidget(self.gm_restore_check)
-        auto_row.addStretch(1)
-        gm_grid.addLayout(auto_row, 1, 1)
-        gm_grid.setColumnStretch(1, 1)
+        root.addLayout(form_grid)
 
-        root.addWidget(gm_group)
+        # 3. Large highlighted horizontally-centered CTA button (no divider line)
+        root.addSpacing(4)
+        cta_row = QtWidgets.QHBoxLayout()
+        cta_row.setContentsMargins(0, 0, 0, 0)
+        cta_row.addStretch(1)
+        self.gamemode_btn = QtWidgets.QPushButton("切换到 Game Mode", self)
+        self.gamemode_btn.setObjectName("primaryGameModeBtn")
+        self.gamemode_btn.setMinimumHeight(44)
+        self.gamemode_btn.setMinimumWidth(240)
+        f_cta = self.gamemode_btn.font()
+        f_cta.setBold(True)
+        f_cta.setPointSize(f_cta.pointSize() + 2)
+        self.gamemode_btn.setFont(f_cta)
+        self.gamemode_btn.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.PointingHandCursor))
+        self._apply_gamemode_btn_style()
+        self.gamemode_btn.clicked.connect(self._on_switch_gamemode)
+        cta_row.addWidget(self.gamemode_btn)
+        cta_row.addStretch(1)
+        root.addLayout(cta_row)
 
-        # 5. Bottom action bar
-        bottom = QtWidgets.QHBoxLayout()
-        bottom.setSpacing(8)
         self.status_label = QtWidgets.QLabel("", self)
+        self.status_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         f_st = self.status_label.font()
         f_st.setPointSize(max(8, f_st.pointSize() - 1))
         self.status_label.setFont(f_st)
         self.status_label.setEnabled(False)
-        bottom.addWidget(self.status_label, 1)
+        root.addWidget(self.status_label)
 
-        self.gamemode_btn = QtWidgets.QPushButton(load_gamepad_icon(), "切换到 Game Mode", self)
-        self.gamemode_btn.clicked.connect(self._on_switch_gamemode)
-        bottom.addWidget(self.gamemode_btn)
-        root.addLayout(bottom)
+    def _apply_gamemode_btn_style(self) -> None:
+        pal = self.palette()
+        accent = pal.color(QtGui.QPalette.ColorRole.Highlight)
+        fg = pal.color(QtGui.QPalette.ColorRole.HighlightedText)
+        hover = accent.lighter(110)
+        pressed = accent.darker(115)
+        self.gamemode_btn.setStyleSheet(
+            f"""
+            QPushButton#primaryGameModeBtn {{
+                background-color: {accent.name()};
+                color: {fg.name()};
+                border: none;
+                border-radius: 8px;
+                padding: 10px 28px;
+            }}
+            QPushButton#primaryGameModeBtn:hover {{
+                background-color: {hover.name()};
+            }}
+            QPushButton#primaryGameModeBtn:pressed {{
+                background-color: {pressed.name()};
+            }}
+            """
+        )
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.PaletteChange and hasattr(self, "gamemode_btn"):
+            self._apply_gamemode_btn_style()
 
     def _setup_dbus(self) -> None:
         bus = QtDBus.QDBusConnection.systemBus()
@@ -523,10 +506,10 @@ class OpdGamingWindow(QtWidgets.QWidget):
             self.fps_buttons[fps].setChecked(True)
 
             self.gm_auto_check.setChecked(conf.get("GAMEMODE_AUTO_PROFILE", "1") == "1")
-            prof = conf.get("GAMEMODE_PROFILE", "gaming")
+            prof = self._power_mod.normalize_profile(conf.get("GAMEMODE_PROFILE", "balanced"))
             idx = self.gm_profile_combo.findData(prof)
             if idx < 0:
-                idx = self.gm_profile_combo.findData("gaming")
+                idx = self.gm_profile_combo.findData("balanced")
             self.gm_profile_combo.setCurrentIndex(max(0, idx))
             self.gm_restore_check.setChecked(conf.get("GAMEMODE_RESTORE_PROFILE", "1") != "0")
         finally:
@@ -546,7 +529,7 @@ class OpdGamingWindow(QtWidgets.QWidget):
         if self._syncing_ui:
             return
         auto = "1" if self.gm_auto_check.isChecked() else "0"
-        prof = str(self.gm_profile_combo.currentData() or "gaming")
+        prof = str(self.gm_profile_combo.currentData() or "balanced")
         restore = "1" if self.gm_restore_check.isChecked() else "0"
         try:
             write_gaming_conf(
@@ -568,12 +551,6 @@ class OpdGamingWindow(QtWidgets.QWidget):
         if self._syncing_ui:
             return
         self._enqueue_power_cmd(["profile", profile], f"已切换至 {PROFILE_LABELS.get(profile, profile)}")
-
-    def _on_gpu_cap_clicked(self, cap: str) -> None:
-        if self._syncing_ui:
-            return
-        desc = "GPU 上限已恢复自动" if cap == "auto" else f"GPU 上限已设为 {cap} MHz"
-        self._enqueue_power_cmd(["gpu-cap", cap], desc)
 
     def _on_bypass_edited(self) -> None:
         if self._syncing_ui:
@@ -724,16 +701,6 @@ class OpdGamingWindow(QtWidgets.QWidget):
                 self.profile_group.setExclusive(True)
                 self.profile_note_label.setText(f"当前: {PROFILE_LABELS.get(eff, eff)}")
                 self.profile_note_label.setVisible(True)
-
-            g_cap = data.get("gpu_cap_mhz")
-            cap_key = "auto" if g_cap is None else str(g_cap)
-            if cap_key in self.gpu_cap_buttons:
-                self.gpu_cap_buttons[cap_key].setChecked(True)
-            else:
-                self.gpu_cap_group.setExclusive(False)
-                for b in self.gpu_cap_buttons.values():
-                    b.setChecked(False)
-                self.gpu_cap_group.setExclusive(True)
 
             self._live_bypass_active = bypass_active
             if end_pct is not None:

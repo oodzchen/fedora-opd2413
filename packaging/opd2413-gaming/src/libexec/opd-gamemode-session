@@ -95,7 +95,7 @@ GAMESCOPE_BIN="$(command -v gamescope)"
 
 CONF_FILE="${OPD_GAMING_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/opd2413/gaming.conf}"
 GAMEMODE_AUTO_PROFILE="1"
-GAMEMODE_PROFILE="gaming"
+GAMEMODE_PROFILE="balanced"
 GAMEMODE_GPU_CAP="auto"
 GAMEMODE_RESTORE_PROFILE="1"
 GAMEMODE_FORCE_COMPOSITION="auto"
@@ -113,9 +113,11 @@ if [[ -r "$CONF_FILE" ]]; then
                 [[ "$_v" == "0" || "$_v" == "1" ]] && GAMEMODE_AUTO_PROFILE="$_v"
                 ;;
             GAMEMODE_PROFILE)
-                if [[ "$_v" =~ ^(silent|power-saver|balanced|sustained|gaming-cool|gaming|performance|extreme)$ ]]; then
-                    GAMEMODE_PROFILE="$_v"
-                fi
+                case "$_v" in
+                    silent|power-saver)                GAMEMODE_PROFILE="power-saver" ;;
+                    balanced|gaming|gaming-cool|sustained) GAMEMODE_PROFILE="balanced" ;;
+                    performance|extreme)               GAMEMODE_PROFILE="performance" ;;
+                esac
                 ;;
             GAMEMODE_GPU_CAP)
                 if [[ "$_v" == "auto" || "$_v" =~ ^[1-9][0-9]*$ ]]; then
@@ -214,7 +216,7 @@ p = subprocess.run(["/usr/bin/opd-power", "status", "--json"], capture_output=Tr
 if p.returncode == 0:
     d = json.loads(p.stdout)
     prof = d.get("effective_profile") or "balanced"
-    if prof not in ("silent", "power-saver", "balanced", "sustained", "gaming-cool", "gaming", "performance", "extreme"):
+    if prof not in ("power-saver", "balanced", "performance"):
         prof = "balanced"
     cap = d.get("gpu_cap_mhz")
     print(prof)
